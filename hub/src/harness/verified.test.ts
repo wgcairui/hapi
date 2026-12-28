@@ -94,6 +94,9 @@ test.skipIf(process.platform !== 'darwin')('rework prompt carries the real reaso
         await verifiedTask(f.ledger, f.task, 's', f.head, 'x.ts', 'fix x', f.run)
         const prompt = f.prompts['implement-rework']
         expect(prompt).toContain(REASON)
+        for (const key of ['implement', 'implement-rework']) {
+            expect(f.prompts[key]?.split('\n').at(-1)).toContain('本次批准范围仅为 x.ts')
+        }
         expect(prompt).toContain('+export const x = 2')
         expect(prompt).toContain('禁止新增任何文件')
         expect(f.prompts['review-rework']).toContain('fix x')

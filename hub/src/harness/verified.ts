@@ -15,7 +15,7 @@ export async function verifiedTask(ledger: Ledger, task: string, session: string
     ledger.addStep(task, {key:'verified'})
     const red = await run('implement', [
         '测试先行。只改 ' + suite + '，在文件末尾追加一个独立的 bun:test 回归测试，必须用 edit 精确匹配末尾几行并原样保留再追加，禁止用 write 重写全文。',
-        '读 ' + source + ' 确认现状，但本轮不要修改实现。验证由调度器执行。', question
+        '读 ' + source + ' 确认现状，但本轮不要修改实现。验证由调度器执行。', question, '本次仅追加测试。禁止修改实现或创建文件。'
     ].join('\n'), 'regression-first', 'regression')
     if (!red.cwd) throw new Error('Missing test checkout')
     let tests = checkedFile(red.cwd, head, suite)
@@ -58,9 +58,10 @@ export async function verifiedTask(ledger: Ledger, task: string, session: string
     }
     const plan = await run('plan', '仅给出简短方案，不超过 150 字。相同回归测试在两个隔离目录均失败。请给出最小修复方案及边界，不执行工具。\n' +
         second.handoff + '\n两次验证的末尾：\n' + first.evidence.slice(-1100) + '\n' + second.evidence.slice(-1100), 'two-failed-checks', 'plan')
+    const scope = '本次批准范围仅为 ' + source + '。测试已经在另一个工作树完成，由调度器自动合并验证。即使当前副本没有该测试，也绝对禁止复制、追加测试或创建文件。只改实现。'
     const fixed = await run('implement', [
         '只修改 ' + source + '。在全新基线上完成完整修复。禁止新增任何文件、脚本或修改测试，原始验证输出由调度器运行测试后提供，无需自行运行或申请命令权限。',
-        question, '失败证据及测试差异：', second.handoff, second.evidence.slice(-1100), '专家建议：', plan.reply
+        question, '失败证据及测试差异：', second.handoff, second.evidence.slice(-1100), '专家建议：', plan.reply, scope
     ].join('\n'), 'expert-handoff', 'implement')
     if (!fixed.cwd || fixed.effective !== red.effective) throw new Error('Implementation binding changed')
     const code = checkedFile(fixed.cwd, head, source)
@@ -103,7 +104,7 @@ export async function verifiedTask(ledger: Ledger, task: string, session: string
         }
         const reworked = await run('implement', [
             '只修改 ' + source + '。在全新基线上完成完整修复。禁止新增任何文件、脚本或修改测试，原始验证输出由调度器运行测试后提供，无需自行运行或申请命令权限。',
-            question, '独立审查 BLOCK，理由：', reason, '当前测试差异：', tests.diff, '前一轮实现差异：', code.diff
+            question, '独立审查 BLOCK，理由：', reason, '当前测试差异：', tests.diff, '前一轮实现差异：', code.diff, scope
         ].join('\n'), 'review-blocked', 'implement-rework')
         if (!reworked.cwd || reworked.effective !== fixed.effective) throw new Error('Implementation binding changed')
         const reworkCode = checkedFile(reworked.cwd, head, source)
