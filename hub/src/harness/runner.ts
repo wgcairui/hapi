@@ -65,6 +65,8 @@ export function samples(raw: unknown): WindowSample[] {
 // No prompt or credential goes into argv. Do not retry a command with an uncertain outcome.
 export function invoke(home: string, args: string[], input?: string, cwd = process.cwd()): unknown {
     return JSON.parse(execFileSync(join(home, 'hapi'), ['harness', ...args], {
+        // Bound discovery only. A timed out write cannot safely be repeated.
+        timeout: args[0] === 'models' || args[0] === 'quota' ? 45_000 : undefined,
         cwd, input: input ?? '', encoding: 'utf8', stdio: ['pipe', 'pipe', 'inherit'], maxBuffer: 8 * 1024 * 1024
     }))
 }

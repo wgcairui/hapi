@@ -45,6 +45,18 @@ function git(cwd: string, ...args: string[]) {
 
 const home = join(homedir(), '.hapi-personal')
 
+// Retry only reads. The final response (including exhausted quota) is authoritative.
+async function queryWithBackoff<T>(load: () => T, valid: (value: T) => boolean): Promise<T> {
+    for (let attempt = 0; ; attempt++) {
+        try {
+            const value = load()
+            if (attempt === 3 || valid(value)) return value
+        } catch (error) {
+            if (attempt === 3) throw error
+        }
+        await Bun.sleep(150 * 2 ** attempt)
+    }
+}
 
 // One authenticated message is one task. The local operator selects the repository
 // and approves each pinned command using the existing #10 terminal challenge.
@@ -99,7 +111,7 @@ export async function dispatch(home: string, session: string, message: { id: str
         if (task.status !== 'running') return
         const scope = JSON.stringify({ root, head, text: message.text, verified })
         if (verified && ledger.getStep(task.id, 'operator-decision')) throw new Error('Pending operator decision')
-        const models = candidates(invoke(home, ['models']))
+        let models: Candidate[] | undefined
         let previous: string[] = []
         async function run(role: string, prompt: string, trigger = 'role', key = role) {
             if (realpathSync(root) !== root || git(root, 'rev-parse', 'HEAD') !== head) throw new Error('Workspace changed')
@@ -107,9 +119,18 @@ export async function dispatch(home: string, session: string, message: { id: str
             if (step.payload !== scope) throw new Error('Task version or directory changed')
             previous = [key]
             if (step.status === 'accepted') return receipt.parse(JSON.parse(step.result!))
+            if (!models) {
+                const ready = (list: Candidate[]) => verified
+                    ? ['implement','plan','review'].every(kind => list.some(m => m.roles.includes(kind)))
+                    : list.length > 0
+                models = await queryWithBackoff(() => candidates(invoke(home, ['models'])), ready).catch(() => [])
+                if (!ready(models)) throw new Error('Model discovery failed')
+            }
+            const relevant = models.filter(m => m.roles.includes(role))
             let fresh = new Set<string>()
             await refreshBudget(budget, async () => {
-                const windows = samples(invoke(home, ['quota']))
+                const windows = await queryWithBackoff(() => samples(invoke(home, ['quota'])),
+                    list => relevant.every(m => list.some(w => w.pool === m.pool)))
                 fresh = new Set(windows.map(w => w.pool))
                 return windows
             }, false, true)
@@ -124,6 +145,7 @@ export async function dispatch(home: string, session: string, message: { id: str
             ) }
             console.log(JSON.stringify(decision))
             const target = choice.selected
+            if (!target && !relevant.some(m => fresh.has(m.pool))) throw new Error('Waiting for fresh quota')
             if (!target) throw new Error('Waiting for an eligible subscription')
             const available = budget.remaining(target.pool, now)
             if (available === null) throw new Error('Waiting for fresh quota')

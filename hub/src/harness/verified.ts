@@ -1,7 +1,7 @@
 import { readFileSync, realpathSync } from 'node:fs'
 import { join } from 'node:path'
 import { Escalation } from './escalation'
-import { checkedFile, sourcePath, verify } from './verify'
+import { checkedFile, sourcePath, verificationDigest, verify } from './verify'
 import type { Ledger } from './ledger'
 
 type Result = { effective: string, reply: string, cwd?: string }
@@ -27,15 +27,23 @@ export async function verifiedTask(ledger: Ledger, task: string, session: string
     // observation instead of incrementing the strike count or consulting twice.
     function check(number: number, code: string, diff: string) {
         const key = 'check-' + number
-        const step = ledger.addStep(task, { key, deps: [number === 1 ? 'regression' : number === 2 ? 'check-1' : 'implement'] })
-        if (step.status === 'accepted') return JSON.parse(step.result!) as ReturnType<typeof observe>
+        const dep = number === 1 ? 'regression' : number === 2 ? 'check-1'
+            : number === 3 ? 'implement' : number === 4 ? 'implement-rework' : null
+        if (!dep) throw new Error('Unexpected check number')
+        const step = ledger.addStep(task, { key, deps: [dep] })
+        const digest = verificationDigest(tests.text, code)
+        if (step.status === 'accepted') {
+            const saved = JSON.parse(step.result!) as ReturnType<typeof observe>
+            if (saved.digest !== digest) throw new Error('Verification inputs changed')
+            return saved
+        }
         const {attempt, deduplicated} = ledger.beginAttempt(task, key, session, step.id)
         if (deduplicated) throw new Error('Unconfirmed verification')
         const result = verify(source, code, tests.text)
         function observe() {
             const decision = policy.observe({task, attempt:attempt.id, check:suite,
                 kind:result.passed ? 'pass' : 'fail', evidence:result.evidence, diff, question})
-            const record = { ...result, ...decision, attempt: attempt.id }
+            const record = { digest, ...result, ...decision, attempt: attempt.id }
             ledger.recordResult(attempt, key, JSON.stringify(record))
             return record
         }
@@ -58,13 +66,49 @@ export async function verifiedTask(ledger: Ledger, task: string, session: string
     const third = check(3, code.text, code.diff)
     if (!third.passed || third.action !== 'review') throw new Error('Attempt limit; operator decision required')
     const review = await run('review', [
-        '独立审查以下变更与验证证据。只有符合要求且无阻塞问题才在首行单独写 APPROVE，否则首行写 BLOCK 并说明原因。',
+        '独立审查以下变更与验证证据。只有符合要求且无阻塞问题才在首行单独写 APPROVE，否则首行单独写 BLOCK，下一行说明原因。',
         question, tests.diff, code.diff, third.evidence
     ].join('\n'), 'verified-diff', 'review')
-    if (review.effective === fixed.effective || review.reply.trim().split(/\r?\n/)[0]?.trim() !== 'APPROVE') {
+    // Independent review: APPROVE accepts. A first-line BLOCK that carries a real
+    // reason (content beyond the BLOCK line) grants exactly one rework round with
+    // the actual reason and the previous round's diff; any other BLOCK — bare
+    // first-line BLOCK, non-APPROVE verdict, or a second BLOCK after rework —
+    // stops for operator decision.
+    const firstLine = (reply: string) => reply.trim().split(/\r?\n/)[0]?.trim() ?? ''
+    const blockReason = (reply: string) => {
+        const lines = reply.trim().split(/\r?\n/)
+        return lines[0]?.trim() === 'BLOCK' ? lines.slice(1).join('\n').trim() : null
+    }
+    let evidence = third, verdict = review
+    let implementKey = 'implement', checkKey = 'check-3', reviewKey = 'review'
+    if (review.effective === fixed.effective) throw new Error('Independent review requires operator')
+    const reason = blockReason(review.reply)
+    if (reason !== null) {
+        if (reason === '') throw new Error('Independent review requires operator')
+        const reworked = await run('implement', [
+            '只修改 ' + source + '。不要编辑测试，调度器会复用首轮测试。禁止提交。',
+            question, '独立审查 BLOCK，理由：', reason, '前一轮实现差异：', code.diff
+        ].join('\n'), 'review-blocked', 'implement-rework')
+        if (!reworked.cwd || reworked.effective !== fixed.effective) throw new Error('Implementation binding changed')
+        const reworkCode = checkedFile(reworked.cwd, head, source)
+        evidence = check(4, reworkCode.text, reworkCode.diff)
+        if (!evidence.passed || evidence.action !== 'review') throw new Error('Attempt limit; operator decision required')
+        verdict = await run('review', [
+            '独立审查以下变更与验证证据。只有符合要求且无阻塞问题才在首行单独写 APPROVE，否则首行写 BLOCK 并说明原因。',
+            question, tests.diff, reworkCode.diff, evidence.evidence
+        ].join('\n'), 'verified-diff', 'review-rework')
+        if (verdict.effective === reworked.effective || firstLine(verdict.reply) !== 'APPROVE') {
+            throw new Error('Independent review requires operator')
+        }
+        implementKey = 'implement-rework'
+        checkKey = 'check-4'
+        reviewKey = 'review-rework'
+    } else if (firstLine(review.reply) !== 'APPROVE') {
         throw new Error('Independent review requires operator')
     }
-    if (!ledger.acceptStep(task, 'verified', JSON.stringify({check:third.attempt, reviewer:review.effective}))) {
+    if (!ledger.acceptStep(task, 'verified', JSON.stringify({
+        check: evidence.attempt, reviewer: verdict.effective, implementKey, checkKey, reviewKey
+    }))) {
         throw new Error('Cancelled')
     }
 }

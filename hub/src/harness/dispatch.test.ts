@@ -126,3 +126,69 @@ test('restart resumes after quota wait, deduplicates results and stops on mismat
         rmSync(dir,{recursive:true,force:true})
     }
 })
+
+test('bounded backoff retries transient query errors, never quota rejection', async () => {
+    const dir = mkdtempSync(join(tmpdir(), 'hapi-dispatch-retry-'))
+    const repo = join(dir, 'repo')
+    const git = (...args: string[]) => execFileSync('git', args, {
+        cwd: repo, env: { PATH: process.env.PATH, HOME: dir, GIT_CONFIG_NOSYSTEM: '1' }, encoding: 'utf8'
+    })
+    const raw = models.map(m => ({ executor:m.pool, provider:m.pool === 'pi' ? 'zai-coding-cn' : 'openai', id:m.id, displayName:m.id }))
+    const quota = (usedPercent: number) => {
+        const now = Date.now()
+        const window = { usedPercent, resetsAt: now + 60000 }
+        return { status:'ok', queriedAt:now, fiveHour:window, sevenDay:window,
+            codex:{ status:'ok', updatedAt:now, windows:[{ ...window, window:'weekly' }] } }
+    }
+    const runMock = (repo: string, args: string[]) => {
+        if (args[1] === 'implement') writeFileSync(join(repo,'file'), 'new')
+        return { head:args[2], reply:'analysis', cwd:repo, effective:args[3]!.split('/').pop() }
+    }
+    try {
+        mkdirSync(repo)
+        git('init','-q')
+        writeFileSync(join(repo,'file'), 'old')
+        git('add','file')
+        git('-c','user.name=Test','-c','user.email=test@example.invalid','commit','-qm','base')
+
+        // Persistent quota failure: bounded retries (1 + queryRetries) then waits.
+        let quotaCalls = 0
+        await expect(dispatch(dir,'r1',{ id:'q1', text:'TEST-1 quota' },repo,(home,args) => {
+            if (args[0] === 'models') return raw
+            if (args[0] === 'quota') { quotaCalls++; throw new Error('transient quota') }
+            return runMock(repo,args)
+        })).rejects.toThrow('Waiting')
+        expect(quotaCalls).toBe(4)
+
+        // Quota rejection (exhausted pools present in the snapshot) is not retried.
+        let rejectedCalls = 0
+        await expect(dispatch(dir,'r2',{ id:'q2', text:'TEST-1 quota' },repo,(home,args) => {
+            if (args[0] === 'models') return raw
+            if (args[0] === 'quota') { rejectedCalls++; return quota(100) }
+            return runMock(repo,args)
+        })).rejects.toThrow('Waiting')
+        expect(rejectedCalls).toBe(1)
+
+        // Transient quota errors recover via backoff and dispatch completes.
+        let flakyQuota = 0
+        let quotaTotal = 0
+        await dispatch(dir,'r3',{ id:'q3', text:'TEST-1 quota' },repo,(home,args) => {
+            if (args[0] === 'models') return raw
+            if (args[0] === 'quota') { quotaTotal++; if (quotaTotal <= 2) { flakyQuota++; throw new Error('transient quota') } return quota(1) }
+            return runMock(repo,args)
+        })
+        expect(flakyQuota).toBe(2)
+        expect(quotaTotal).toBeGreaterThan(2)
+
+        // Transient model discovery errors recover via backoff.
+        let modelCalls = 0
+        await dispatch(dir,'r4',{ id:'q4', text:'TEST-1 quota' },repo,(home,args) => {
+            if (args[0] === 'models') { modelCalls++; if (modelCalls <= 2) throw new Error('transient models'); return raw }
+            if (args[0] === 'quota') return quota(1)
+            return runMock(repo,args)
+        })
+        expect(modelCalls).toBe(3)
+    } finally {
+        rmSync(dir,{recursive:true,force:true})
+    }
+})

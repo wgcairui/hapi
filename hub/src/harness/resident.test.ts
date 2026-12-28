@@ -4,7 +4,8 @@ import { mkdtempSync, realpathSync, rmSync, writeFileSync, existsSync } from 'no
 import { join } from 'node:path'
 import { tmpdir } from 'node:os'
 import { Ledger } from './ledger'
-import { poll } from './resident'
+import { openPhone } from './phone'
+import { poll, recoverPhone } from './resident'
 import { selectMessage } from './runner'
 import { verifiedTask } from './verified'
 
@@ -88,3 +89,28 @@ test('only capacity waits retry after cooldown, never uncertain executions', asy
         }
     } finally { rmSync(home,{recursive:true,force:true}) }
 })
+
+for (const state of ['waiting','running','review']) {
+    test('restart protects phone decision in ' + state, () => {
+        const home = mkdtempSync(join(tmpdir(),'recover-phone-'))
+        writeFileSync(join(home,'phone.json'),JSON.stringify({session:'s',projects:[]}),{mode:0o600})
+        const phone = openPhone(home)!
+        const ledger = new Ledger(join(home,'dispatch.sqlite'))
+        try {
+            const id = phone.store.create('s','m','{}',1)
+            phone.store.claim(2)
+            phone.store.move(id,'running',state,'',3,'deadbeef')
+            const task = ledger.createTask({dedupKey:JSON.stringify(['s',id])})
+            ledger.addStep(task.id,{key:'implement'})
+            if (state !== 'review') ledger.reserve(task.id,'implement','s','pi','{}',80,false)
+            recoverPhone(home,phone)
+            expect(phone.store.current('s')?.state).toBe(state === 'running' ? 'failed' : 'queued')
+            expect(phone.store.decide('s','deadbeef',state === 'review' ? 'accept' : 'approve',4)).toBe(false)
+            if (state === 'waiting') expect(ledger.reserve(task.id,'implement','s','pi','{}',80,false)).toBeDefined()
+        } finally {
+            phone.db.close()
+            ledger.close()
+            rmSync(home,{recursive:true,force:true})
+        }
+    })
+}
