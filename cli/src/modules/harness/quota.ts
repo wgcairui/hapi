@@ -155,12 +155,15 @@ export async function quota(options: QuotaOptions = {}): Promise<HarnessQuotaRes
             baseUrlSource: 'config',
             apiKeySource: 'config'
         }, { fetchImpl: options.fetchImpl, timeoutMs: options.timeoutMs, now: options.now })
+        const fiveHour = toSafeWindow(result.fiveHour)
+        const sevenDay = toSafeWindow(result.sevenDay)
+        const valid = fiveHour !== null && sevenDay !== null
         return {
-            status: 'ok',
+            status: valid ? 'ok' : 'error',
             checkedAt,
             queriedAt: result.queriedAt,
-            fiveHour: toSafeWindow(result.fiveHour),
-            sevenDay: toSafeWindow(result.sevenDay),
+            fiveHour: valid ? fiveHour : null,
+            sevenDay: valid ? sevenDay : null,
             codex,
             codexDeduped, piCodexConfigured
         }

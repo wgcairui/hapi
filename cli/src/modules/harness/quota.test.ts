@@ -61,7 +61,7 @@ beforeEach(() => {
         templateId: 'zhipu-coding-plan',
         status: 'success',
         fiveHour: { usedPercent: 1, resetsAt: null },
-        sevenDay: null,
+        sevenDay: { usedPercent: 2, resetsAt: null },
         queriedAt: 9999,
         stale: false
     })
@@ -214,4 +214,17 @@ it('does not expose failed probe output or invalid data', async () => {
     expect(JSON.stringify(response)).not.toContain('private text')
     probeCodexQuotaMock.mockResolvedValueOnce(codexAccount({buckets:[{usedPercent:Infinity, remainingPercent:-1}]}))
     expect(toAccounts(await quota()).accounts[1]?.buckets).toEqual([])
+})
+
+it('never advertises a partial or malformed Coding Plan as available', async () => {
+    mockFiles({ [PI_AUTH_PATH]: JSON.stringify({ 'zai-coding-cn': { type: 'api_key', key: 'dummy' } }) })
+    const good = { usedPercent: 0, resetsAt: 2000 }
+    for (const bad of [null, { usedPercent: NaN }, { usedPercent: -1 }, { usedPercent: 101 }]) {
+        for (const [fiveHour, sevenDay] of [[bad, good], [good, bad]]) {
+            executeTemplateMock.mockResolvedValueOnce({ fiveHour, sevenDay, queriedAt: 1000 })
+            const accounts = toAccounts(await quota()).accounts
+            expect(accounts[0]).toMatchObject({ status: 'error', available: false, buckets: [] })
+            expect(accounts[1]?.status).toBe('ok')
+        }
+    }
 })

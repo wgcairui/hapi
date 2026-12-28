@@ -277,33 +277,54 @@ function normalizeZenMuxWindows(body: unknown): { fiveHour: UsageQueryWindow | n
     }
 }
 
+/**
+ * Strict decimal parsing for Zhipu quota fields: only finite numbers and plain
+ * decimal strings are accepted — never arrays, booleans, or hex/other radix forms.
+ */
+function parseZhipuDecimal(value: unknown): number | null {
+    if (typeof value === 'number') return Number.isFinite(value) ? value : null
+    if (typeof value !== 'string') return null
+    const trimmed = value.trim()
+    return /^-?\d+(\.\d+)?$/.test(trimmed) ? Number(trimmed) : null
+}
+
+/**
+ * Zhipu percentages must already be finite and within 0–100 before any
+ * normalization; invalid values are never repaired into a usable window.
+ */
+function normalizeZhipuWindow(item: Record<string, unknown>): UsageQueryWindow | null {
+    const percent = parseZhipuDecimal(getUsageJsonPath(item, 'percentage'))
+    if (percent === null || percent < 0 || percent > 100) return null
+    return {
+        usedPercent: clampPercent(percent),
+        resetsAt: parseResetTimestamp(getUsageJsonPath(item, 'nextResetTime'), 'milliseconds')
+    }
+}
+
 function normalizeZhipuWindows(body: unknown): { fiveHour: UsageQueryWindow | null; sevenDay: UsageQueryWindow | null } {
     const limits = getUsageJsonPath(body, 'data.limits')
-    if (!Array.isArray(limits)) return emptyUsageWindows()
-    const candidates = limits.filter((item): item is Record<string, unknown> => Boolean(item) && typeof item === 'object')
-        .filter((item) => {
-            const type = String(item.type ?? '').toLowerCase()
-            return type === 'tokens_limit' || type === 'credit_limit'
-        })
-        .map((item) => ({
-            item,
-            window: normalizeUsageWindow(item, {
-                percentPath: 'percentage',
-                percentScale: 'percent',
-                resetPath: 'nextResetTime',
-                resetUnit: 'milliseconds'
-            }),
-            unit: Number(item.unit)
-        }))
-        .filter((candidate): candidate is { item: Record<string, unknown>; window: UsageQueryWindow; unit: number } => candidate.window !== null)
-
-    let fiveHour = candidates.find((candidate) => candidate.unit === 3)?.window ?? null
-    let sevenDay = candidates.find((candidate) => candidate.unit === 6)?.window ?? null
-    const remaining = candidates.filter((candidate) => candidate.window !== fiveHour && candidate.window !== sevenDay)
-        .sort((left, right) => Number(left.window.resetsAt !== null) - Number(right.window.resetsAt !== null)
-            || (left.window.resetsAt ?? Number.MIN_SAFE_INTEGER) - (right.window.resetsAt ?? Number.MIN_SAFE_INTEGER))
-    if (!fiveHour) fiveHour = remaining.shift()?.window ?? null
-    if (!sevenDay) sevenDay = remaining.shift()?.window ?? null
+    if (!Array.isArray(limits)) {
+        throw new UsageQueryExecutionError('Usage response is missing a required Zhipu quota window')
+    }
+    // A duplicate is ambiguous, including when only one copy parses successfully.
+    const windows = new Map<number, UsageQueryWindow>()
+    for (const item of limits) {
+        if (!item || typeof item.type !== 'string') continue
+        const type = item.type.toLowerCase()
+        if (type !== 'tokens_limit' && type !== 'credit_limit') continue
+        const unit = parseZhipuDecimal(item.unit)
+        if (unit !== 3 && unit !== 6) continue
+        const window = normalizeZhipuWindow(item)
+        if (!window || windows.has(unit)) {
+            throw new UsageQueryExecutionError('Usage response is missing a required Zhipu quota window')
+        }
+        windows.set(unit, window)
+    }
+    const fiveHour = windows.get(3)
+    const sevenDay = windows.get(6)
+    if (!fiveHour || !sevenDay) {
+        throw new UsageQueryExecutionError('Usage response is missing a required Zhipu quota window')
+    }
     return { fiveHour, sevenDay }
 }
 

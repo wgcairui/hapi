@@ -109,6 +109,32 @@ describe("createGate", () => {
     }
   });
 
+  it("rejects non-finite time values", () => {
+    for (const t of [NaN, Infinity, -Infinity]) {
+      const expGate = createGate(scope, t);
+      const expRes = expGate.approve(at());
+      expect(expRes.ok).toBe(false);
+      expect(expRes.reason).toBe("approval window has expired");
+
+      const nowGate = createGate(scope, 2000);
+      const nowRes = nowGate.approve(at(t));
+      expect(nowRes.ok).toBe(false);
+      expect(nowRes.reason).toBe("approval window has expired");
+    }
+  });
+
+  it("mutating the original scope after creation does not change the gate scope", () => {
+    const mutable = { ...scope };
+    const gate = createGate(mutable, 2000);
+    mutable.task = "task-evil";
+    // mutated value is rejected; failed attempts do not consume the one-shot
+    const res = gate.approve({ ...at(), task: mutable.task });
+    expect(res.ok).toBe(false);
+    expect(res.reason).toBe("attempt does not match the approved scope");
+    // snapshot kept: original values still match
+    expect(gate.approve(at()).ok).toBe(true);
+  });
+
   it("gates are independent", () => {
     const a = createGate(scope, 2000);
     const b = createGate({ ...scope, task: "task-10" }, 2000);

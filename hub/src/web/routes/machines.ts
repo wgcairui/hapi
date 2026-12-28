@@ -392,6 +392,10 @@ export function createMachinesRoutes(
         const refreshQuery = c.req.query('refresh')
         const refresh = refreshQuery === '1' || refreshQuery === 'true'
 
+        if (!refresh && process.env.HAPI_QUOTA_AUTO_REFRESH === '0') {
+            return c.json({ accounts: [], fetchedAt: 0 })
+        }
+
         try {
             return c.json(await engine.getAgentQuotas(machineId, { refresh }))
         } catch (error) {
