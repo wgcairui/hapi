@@ -4,7 +4,7 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { pathToFileURL } from 'node:url';
 import { afterEach, describe, expect, it, vi } from 'vitest';
-import { PEER_CONTACT_SUMMARY } from '@hapi/protocol/sessionCitation';
+import { PEER_CONTACT_SUMMARY, PEER_REPLY_VIA_PARAM_DESCRIPTION } from '@hapi/protocol/sessionCitation';
 import { materializePiExtension, PI_EXTENSION_SOURCE } from './hapiExtension';
 
 describe('pi bundled extension source', () => {
@@ -96,12 +96,14 @@ describe('pi peer MCP integration', () => {
 
     it('registers the HAPI MCP URL as a direct Pi MCP server', () => {
         vi.stubEnv('HAPI_PI_MCP_URL', 'http://127.0.0.1:12345/');
+        vi.stubEnv('HAPI_MCP_TOKEN', 'session-token');
         const harness = loadExtension();
 
         expect(harness.registerMcpServer).toHaveBeenCalledWith('hapi', {
             url: 'http://127.0.0.1:12345/',
+            headers: { Authorization: 'Bearer session-token' },
             exposure: 'direct',
-            description: 'HAPI peer-session tools for this HAPI session',
+            description: 'HAPI tools for this HAPI session',
         });
         expect(harness.prompt()).toContain('read it with mcp__hapi__inspect_peer');
         expect(harness.prompt()).toContain(PEER_CONTACT_SUMMARY);
@@ -109,12 +111,23 @@ describe('pi peer MCP integration', () => {
         expect(harness.prompt()).not.toContain('Peer session tools (inspect_peer / ping_peer / list_peers) are disabled');
     });
 
-    it('honors HAPI_DISABLE_PEER_TOOLS and injects the disabled steer', () => {
+    it('honors HAPI_DISABLE_PEER_TOOLS and injects the disabled steer', async () => {
         vi.stubEnv('HAPI_PI_MCP_URL', 'http://127.0.0.1:12345/');
+        vi.stubEnv('HAPI_MCP_TOKEN', 'session-token');
         vi.stubEnv('HAPI_DISABLE_PEER_TOOLS', 'yes');
         const harness = loadExtension();
+        const toolCall = harness.handlers.get('tool_call')![0];
+        const confirm = vi.fn(async () => true);
 
-        expect(harness.registerMcpServer).not.toHaveBeenCalled();
+        // Non-peer HAPI tools (session_waiting, session_job, ...) still come from
+        // the server; it omits peer tools itself.
+        expect(harness.registerMcpServer).toHaveBeenCalledTimes(1);
+        expect(harness.registerMcpServer).toHaveBeenCalledWith('hapi', expect.objectContaining({
+            url: 'http://127.0.0.1:12345/',
+            headers: { Authorization: 'Bearer session-token' },
+        }));
+        expect(await toolCall({ toolName: 'mcp__hapi__ping_peer', input: {} }, { ui: { confirm } })).toBeUndefined();
+        expect(confirm).not.toHaveBeenCalled();
         expect(harness.prompt()).toContain('Peer session tools (inspect_peer / ping_peer / list_peers) are disabled');
         expect(harness.prompt()).not.toContain('mcp__hapi__inspect_peer');
     });
@@ -224,6 +237,7 @@ describe('pi peer MCP integration', () => {
 
     it('executes direct peer tools by proxying to the MCP HTTP server', async () => {
         vi.stubEnv('HAPI_PI_MCP_URL', 'http://127.0.0.1:12345/');
+        vi.stubEnv('HAPI_MCP_TOKEN', 'session-token');
         const harness = loadExtension({ registerMcpServer: false });
         const listTool = harness.registeredTools.get('mcp__hapi__list_peers');
         expect(listTool).toBeDefined();
@@ -248,6 +262,71 @@ describe('pi peer MCP integration', () => {
             isError: false,
         });
         expect(fetchMock).toHaveBeenCalledTimes(2);
+        for (const [, init] of fetchMock.mock.calls) {
+            expect(init.headers).toMatchObject({ Authorization: 'Bearer session-token' });
+        }
+    });
+
+    it('advertises replyVia on the direct ping_peer and spawn_peer parameters', () => {
+        vi.stubEnv('HAPI_PI_MCP_URL', 'http://127.0.0.1:12345/');
+        const harness = loadExtension({ registerMcpServer: false });
+
+        const pingParams = harness.registeredTools.get('mcp__hapi__ping_peer')?.parameters;
+        expect(pingParams?.replyVia).toMatchObject({ enum: ['caller', 'hub'], description: PEER_REPLY_VIA_PARAM_DESCRIPTION });
+        const spawnParams = harness.registeredTools.get('mcp__hapi__spawn_peer')?.parameters;
+        expect(spawnParams?.replyVia).toMatchObject({ enum: ['caller', 'hub'], description: PEER_REPLY_VIA_PARAM_DESCRIPTION });
+    });
+
+    it('forwards replyVia from ping_peer to the MCP tools/call arguments', async () => {
+        vi.stubEnv('HAPI_PI_MCP_URL', 'http://127.0.0.1:12345/');
+        const harness = loadExtension({ registerMcpServer: false });
+        const pingTool = harness.registeredTools.get('mcp__hapi__ping_peer');
+        expect(pingTool).toBeDefined();
+
+        const fetchMock = vi.fn()
+            .mockResolvedValueOnce({
+                ok: true,
+                status: 200,
+                headers: new Headers({ 'mcp-session-id': 'session-ping-reply-via' }),
+            })
+            .mockResolvedValueOnce({
+                ok: true,
+                status: 200,
+                text: async () => 'event: message\ndata: {"result":{"content":[{"type":"text","text":"ok"}],"isError":false},"jsonrpc":"2.0","id":1}\n\n',
+            });
+        vi.stubGlobal('fetch', fetchMock);
+
+        await pingTool.execute('call-id-5', { sessionIdPrefix: 'abc', message: 'hi', waitForReply: true, replyVia: 'hub' });
+
+        const call = JSON.parse(fetchMock.mock.calls[1][1].body);
+        expect(call.params.name).toBe('ping_peer');
+        expect(call.params.arguments).toMatchObject({ waitForReply: true, replyVia: 'hub' });
+    });
+
+    it('forwards replyVia from spawn_peer to the MCP tools/call arguments', async () => {
+        vi.stubEnv('HAPI_PI_MCP_URL', 'http://127.0.0.1:12345/');
+        const harness = loadExtension({ registerMcpServer: false });
+        const spawnTool = harness.registeredTools.get('mcp__hapi__spawn_peer');
+        expect(spawnTool).toBeDefined();
+
+        const fetchMock = vi.fn()
+            .mockResolvedValueOnce({
+                ok: true,
+                status: 200,
+                headers: new Headers({ 'mcp-session-id': 'session-spawn-reply-via' }),
+            })
+            .mockResolvedValueOnce({
+                ok: true,
+                status: 200,
+                text: async () => 'event: message\ndata: {"result":{"content":[{"type":"text","text":"spawned"}],"isError":false},"jsonrpc":"2.0","id":1}\n\n',
+            });
+        vi.stubGlobal('fetch', fetchMock);
+
+        await spawnTool.execute('call-id-6', { directory: '/tmp', message: 'go', replyVia: 'caller' });
+
+        const call = JSON.parse(fetchMock.mock.calls[1][1].body);
+        expect(call.params.name).toBe('spawn_peer');
+        expect(call.params.arguments).toMatchObject({ replyVia: 'caller' });
     });
 
     it('propagates cancellation signal to fetch calls', async () => {

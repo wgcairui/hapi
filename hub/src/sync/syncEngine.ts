@@ -44,6 +44,7 @@ import {
     waitUntilSessionActive,
 } from './sessionJobWake'
 import { SessionReceiptService } from './sessionReceiptService'
+import { GroupMemberWaitingNoticeService, MEMBER_WAITING_NOTICE_DELAY_MS } from './groupMemberWaitingNotice'
 import { forgetSessionSteerSentAt, rememberSteerSentAt } from './steerSentAt'
 
 import { isUserInputMessage } from '../store/sessionUserActivity'
@@ -130,6 +131,13 @@ const NOTIFY_REWIND_MESSAGE_SCAN = 60
 
 type PiResumeAttempt = NonNullable<NonNullable<Session['metadata']>['piResumeAttempt']>
 type PtyResumeAttempt = NonNullable<NonNullable<Session['metadata']>['ptyResumeAttempt']>
+
+function resolveMemberWaitingNoticeDelayMs(): number {
+    const raw = process.env.HAPI_MEMBER_WAITING_NOTICE_DELAY_MS?.trim()
+    if (!raw) return MEMBER_WAITING_NOTICE_DELAY_MS
+    const parsed = Number(raw)
+    return Number.isFinite(parsed) && parsed >= 0 ? Math.floor(parsed) : MEMBER_WAITING_NOTICE_DELAY_MS
+}
 
 export type { Session, SyncEvent } from '@hapi/protocol/types'
 export type { Machine } from './machineCache'
@@ -553,6 +561,7 @@ export class SyncEngine {
 
     stop(): void {
         this.receiptService?.dispose()
+        this.memberWaitingNoticeService?.dispose()
         this.automaticTitleSuggestionService.stop()
         this.titleTurnCompletedIds.clear()
         if (this.inactivityTimer) {
@@ -573,6 +582,9 @@ export class SyncEngine {
     // ---- Receipts ------------------------------------------------------------
     private receiptService: SessionReceiptService | null = null
 
+    // ---- Group member waiting notices ----------------------------------------
+    private memberWaitingNoticeService: GroupMemberWaitingNoticeService | null = null
+
     /** Lazily built; `sweep()` at hub start loads what a previous process left. */
     get sessionReceipts(): SessionReceiptService {
         this.receiptService ??= new SessionReceiptService({
@@ -590,11 +602,37 @@ export class SyncEngine {
                     }
                     : null
             },
-            wake: async (sessionId) => await this.wakeSession(sessionId) !== null,
+            wake: (sessionId) => this.wakeForReceipt(sessionId),
             sendMessage: (sessionId, payload) => this.sendMessage(sessionId, { ...payload, sentFrom: 'hapi-system' }),
             log: (message, detail) => console.warn(message, detail)
         })
         return this.receiptService
+    }
+
+    /**
+     * Watches active group members that stay blocked on a permission or question
+     * request and posts one short notice into their leader's session.
+     */
+    get groupMemberWaitingNotices(): GroupMemberWaitingNoticeService {
+        this.memberWaitingNoticeService ??= new GroupMemberWaitingNoticeService({
+            store: this.store,
+            getSession: (sessionId) => this.sessionCache.getSession(sessionId) ?? null,
+            getSessions: () => this.sessionCache.getSessions(),
+            wake: (sessionId) => this.wakeForReceipt(sessionId),
+            sendMessage: (sessionId, payload) => this.sendMessage(sessionId, { ...payload, sentFrom: 'hapi-system' }),
+            delayMs: resolveMemberWaitingNoticeDelayMs(),
+            log: (message, detail) => console.warn(message, detail)
+        })
+        return this.memberWaitingNoticeService
+    }
+
+    /** OpenCode /clear redirects messages to its replacement. Never wake across namespaces. */
+    private async wakeForReceipt(sessionId: string): Promise<boolean> {
+        const session = this.sessionCache.getSession(sessionId)
+        if (!session?.namespace) return false
+        const targetId = session.metadata?.supersededBySessionId ?? sessionId
+        if (this.sessionCache.getSession(targetId)?.namespace !== session.namespace) return false
+        return await this.wakeSession(targetId) !== null
     }
 
     /**
@@ -646,13 +684,15 @@ export class SyncEngine {
      * ahead of it.
      */
     private observeWatchedState(sessionId: string, before: WatchedState, after: Session | undefined): void {
-        if (!this.receiptService) return
-        const next = this.snapshotWatchedState(after)
-        this.receiptService.observe(sessionId, {
-            thinking: next.thinking,
-            active: next.active,
-            ...(after ? sessionWork(after) : { blocked: false, background: false })
-        })
+        if (this.receiptService) {
+            const next = this.snapshotWatchedState(after)
+            this.receiptService.observe(sessionId, {
+                thinking: next.thinking,
+                active: next.active,
+                ...(after ? sessionWork(after) : { blocked: false, background: false })
+            })
+        }
+        this.groupMemberWaitingNotices.observe(sessionId)
     }
 
     subscribe(listener: SyncEventListener): () => void {
@@ -1912,6 +1952,7 @@ export class SyncEngine {
                 this.requeuePendingJobTerminalWakes()
                 // And receipts that were waiting for a session on it.
                 this.receiptService?.retryPending()
+                this.memberWaitingNoticeService?.retryDeferred()
             }
             return
         }
@@ -3060,6 +3101,7 @@ export class SyncEngine {
             this.requeuePendingJobTerminalWakes()
             // And receipts that were waiting for a session on it.
             this.receiptService?.retryPending()
+            this.memberWaitingNoticeService?.retryDeferred()
         }
     }
 
@@ -3132,6 +3174,7 @@ export class SyncEngine {
         this.messageService.releaseMatureScheduledMessages(Date.now(), held)
         void this.reconcileOpenCodeClears()
         this.reconcileDerivedToolWork()
+        this.groupMemberWaitingNotices.sweep()
         this.interruptedTurns?.tick()
     }
 

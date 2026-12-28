@@ -23,6 +23,7 @@ import { randomUUID } from 'node:crypto'
 import type { Store, CancelQueuedMessageResult } from '../store'
 import { EventPublisher } from './eventPublisher'
 import { JOB_WAKE_MESSAGE_LOCAL_ID_PREFIX } from './sessionJobWake'
+import { isGroupMemberWaitingLocalId } from './groupMemberWaitingNotice'
 import type { InputTranslationService } from './inputTranslation'
 
 type StoredMessageForDelivery = ReturnType<Store['messages']['getMessages']>[number]
@@ -1188,6 +1189,8 @@ export class MessageService {
      * prompt — sweeping them would strand the batch continuation (#1489 / #1424).
      * Replies the hub posts on a receipt (`hapi-receipt:`) are skipped as well: a
      * receipt is delivered once, so one swept here would be lost for good.
+     * Group member waiting notices (`hapi-member-waiting:`) are skipped likewise:
+     * one is posted once per pending request and must survive a session-end sweep.
      *
      * Returns the list of localIds that were stamped and the invokedAt timestamp,
      * or null if no messages needed sweeping.
@@ -1205,6 +1208,7 @@ export class MessageService {
                 && !id.startsWith(PEER_MESSAGE_LOCAL_ID_PREFIX)
                 && !id.startsWith(JOB_WAKE_MESSAGE_LOCAL_ID_PREFIX)
                 && !isSessionReceiptMessageLocalId(id)
+                && !isGroupMemberWaitingLocalId(id)
             )
         if (localIds.length === 0) return null
         if (holdUndelivered) {

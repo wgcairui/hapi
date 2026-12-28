@@ -201,7 +201,8 @@ describe('SyncEngine: receipts wiring', () => {
         const h = harness()
         h.addSession('home', { active: false })
         h.addSession('worker')
-        h.engine.sessionReceipts.register('worker', { parentSessionId: 'home', taskLocalId: 'task-1', kind: 'turn_end' })
+        const request = { parentSessionId: 'home', taskLocalId: 'task-1', kind: 'turn_end' } as const
+        const first = h.engine.sessionReceipts.register('worker', request)
         workerTakes(h.store, 'worker', 'task-1', ['Done.'])
 
         // The machine cannot start it now.
@@ -213,11 +214,16 @@ describe('SyncEngine: receipts wiring', () => {
         // Still owed: the worker is watched no more, but the reply has not gone out.
         expect(h.store.sessionReceipts.listUnsettled().map((receipt) => [receipt.childSessionId, receipt.state])).toEqual([['worker', 'pending']])
 
+        // A retry while the parent is offline must not create another receipt.
+        expect(h.engine.sessionReceipts.register('worker', request).id).toBe(first.id)
+
         // The machine reports in and the session can be started now.
         h.machineGone()
         h.setResumable(true)
         h.engine.handleMachineAlive({ machineId: 'mac', time: Date.now() })
         await settle()
+        h.engine.handleMachineAlive({ machineId: 'mac', time: Date.now() })
+        expect(h.engine.sessionReceipts.register('worker', request).id).toBe(first.id)
         await sleep(20)
         expect(h.resumes).toEqual(['home', 'home'])
         expect(h.receipts('home')).toHaveLength(1)
@@ -462,6 +468,24 @@ describe('SyncEngine: receipts over the real session cache', () => {
         expect(h.texts('home-new')).toHaveLength(1)
         expect(h.texts('home-new')[0]).toContain('Finished while the parent was away.')
         expect(h.store.sessionReceipts.get(receipt.id)?.state).toBe('delivered')
+    })
+
+    it('a reply for a session that an OpenCode /clear replaced starts the replacement, since the old row is not resumed', async () => {
+        const h = harness()
+        h.addSession('home', { active: false, ...({ metadata: { supersededBySessionId: 'home-2' } } as object) })
+        h.addSession('home-2', { active: false })
+        h.addSession('worker')
+        h.engine.sessionReceipts.register('worker', { parentSessionId: 'home', taskLocalId: 'task-1', kind: 'turn_end' })
+        workerTakes(h.store, 'worker', 'task-1', ['Done.'])
+
+        h.engine.handleSessionEnd({ sid: 'worker', time: Date.now(), reason: 'completed' })
+        await settle()
+        await sleep(20)
+
+        expect(h.resumes).toEqual(['home-2'])
+        // The service posts to the session the receipt names; the store writes it to the replacement.
+        expect(h.receipts('home')[0]?.text).toContain('Done.')
+        expect(h.store.sessionReceipts.listUnsettled()).toEqual([])
     })
 })
 
