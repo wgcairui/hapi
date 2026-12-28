@@ -20,6 +20,7 @@ export type ValidateWorkspaceDirectoryResult =
 
 export interface ValidateWorkspaceDirectoryOptions {
     approvedNewDirectoryCreation: boolean;
+    requireExisting?: boolean;
 }
 
 /**
@@ -81,6 +82,10 @@ export async function validateWorkspaceDirectory(
         };
     }
 
+    // A resume is bound to the original workspace, even after a previous mkdir grant.
+    if (options.requireExisting) {
+        return { type: 'error', errorMessage: 'Original workspace no longer exists. Resume cancelled.' };
+    }
     if (!approvedNewDirectoryCreation) {
         return { type: 'requestApproval' };
     }

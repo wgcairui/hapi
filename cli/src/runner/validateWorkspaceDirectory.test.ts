@@ -19,6 +19,13 @@ afterEach(async () => {
 });
 
 describe('validateWorkspaceDirectory', () => {
+    it('refuses to recreate a missing resume path even with mkdir approval', async () => {
+        const path = join(workRoot, 'lost');
+        const result = await validateWorkspaceDirectory(path, { approvedNewDirectoryCreation: true, requireExisting: true });
+        expect(result.type).toBe('error');
+        expect(await validateWorkspaceDirectory(path, { approvedNewDirectoryCreation: false })).toEqual({ type: 'requestApproval' });
+    });
+
     it('creates a missing directory when approved', async () => {
         const target = join(workRoot, 'new-workspace');
         const result = await validateWorkspaceDirectory(target, {

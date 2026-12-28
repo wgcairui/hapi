@@ -1507,6 +1507,16 @@ describe('startHappyServer display_links', () => {
         expect((await request({})).status).toBe(401)
         expect((await request({ Authorization: 'Bearer wrong' })).status).toBe(401)
 
+        const other = await startHappyServer({
+            ...sessionClient, sessionId: 'separate-session'
+        } as unknown as ApiSessionClient, { enableLinkPr: false })
+        try {
+            expect((await request({ Authorization: `Bearer ${other.token}` })).status).toBe(401)
+        } finally {
+            await other.stop()
+        }
+        expect(existsSync(other.credentialFile)).toBe(false)
+
         // The long-lived display-links token must not open the MCP tools.
         expect((await request({ Authorization: `Bearer ${readDisplayLinksToken(TEST_SESSION_ID)}` })).status).toBe(401)
 

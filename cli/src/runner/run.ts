@@ -731,6 +731,7 @@ export async function startRunner(options: { workspaceRoots?: string[] } = {}): 
 
       if (sessionType === 'simple') {
         const validation = await validateWorkspaceDirectory(directory, {
+          requireExisting: Boolean(options.existingSessionId || options.resumeSessionId),
           approvedNewDirectoryCreation
         });
         if (validation.type === 'requestApproval') {

@@ -4,6 +4,8 @@
 
 ## #2 执行器与用量
 
+下文保留首次验收记录，最新结论见[订阅与隔离补验](harness-acceptance.md)。
+
 在干净的独立工作树检查 git status，分别只读 scripts/personal-macos/resident.py。Pi 只开放 read，使用空白环境加 HOME、USER 和 PATH，明确指定 zai-coding-cn / glm-5.3-flash，关闭扩展和技能。原生 Codex 使用 ChatGPT 登录，移除 OPENAI_API_KEY、CODEX_API_KEY、OPENAI_BASE_URL，使用 --ignore-user-config --ephemeral -s read-only -m gpt-6-luna。明确要求它执行只读 grep。两者均返回 hub、runner、tunnel 和 13006。前后 git status 均为空。
 
 Pi 的智谱 Coding Plan 入口使用本机保存的专用密钥。用同一凭证能读取套餐窗口，协作期间计数上升。原生 Codex 的账户查询返回 chatgpt，能读取订阅窗口。单独复测的小请求未观察到能逐笔归因的增量。只验证了进程不依赖通用按量环境变量，未变更账号计费设置，无法排除账号侧额外付费或证明每次扣量。#2 保留账单待验。后续 #6 使用独占采样窗口与账户明细交叉验证。
