@@ -130,3 +130,17 @@ test.skipIf(process.platform !== 'darwin')('failed check-4 after rework stops fo
         expect(f.calls).toEqual(['regression', 'plan', 'implement', 'review', 'implement-rework'])
     } finally { f.close() }
 })
+
+test.skipIf(process.platform !== 'darwin')('incorrect assertion requires a separately authorized red regression before rework', async () => {
+    const f = await fixture(key => key === 'review' ? 'BLOCK\n测试断言错误' : 'APPROVE')
+    try {
+        await verifiedTask(f.ledger,f.task,'s',f.head,'x.ts','fix x',async (role,prompt,trigger,key) => {
+            const result = await f.run(role,prompt,trigger,key)
+            if (key === 'regression-rework') return { ...result, cwd: f.root }
+            return result
+        })
+        expect(f.calls.slice(-3)).toEqual(['regression-rework','implement-rework','review-rework'])
+        expect(JSON.parse(f.ledger.getStep(f.task,'check-5')!.result!).passed).toBe(false)
+        expect(accepted(f)).toMatchObject({ testKey:'regression-rework' })
+    } finally { f.close() }
+})

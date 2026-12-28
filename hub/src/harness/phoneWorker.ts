@@ -93,7 +93,7 @@ export async function processPhone(home: string, channel: Channel, options?: Pro
             // 缺省沿用固定键。验收差异始终取这些最终步骤的真实工作树。
             const meta = result('verified') as {
                 check?: unknown, reviewer?: unknown,
-                implementKey?: unknown, checkKey?: unknown, reviewKey?: unknown
+                testKey?: unknown, implementKey?: unknown, checkKey?: unknown, reviewKey?: unknown
             } | null
             const stepKey = (value: unknown, fallback: string) => typeof value === 'string' && value ? value : fallback
             const implementKey = stepKey(meta?.implementKey,'implement')
@@ -102,7 +102,7 @@ export async function processPhone(home: string, channel: Channel, options?: Pro
             const checks = result(checkKey)
             if (!meta || checks?.passed !== true) throw new Error('Not verified')
             const changes = () => {
-                const tests = checkedFile(result('regression').cwd,head,source.replace(/\.ts$/,'.test.ts'))
+                const tests = checkedFile(result(stepKey(meta.testKey,'regression')).cwd,head,source.replace(/\.ts$/,'.test.ts'))
                 const code = checkedFile(result(implementKey).cwd,head,source)
                 if (checks.digest !== verificationDigest(tests.text,code.text)) throw new Error('Verification inputs changed')
                 return tests.diff + code.diff

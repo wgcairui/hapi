@@ -18,7 +18,7 @@ export async function verifiedTask(ledger: Ledger, task: string, session: string
         '读 ' + source + ' 确认现状，但本轮不要修改实现。验证由调度器执行。', question
     ].join('\n'), 'regression-first', 'regression')
     if (!red.cwd) throw new Error('Missing test checkout')
-    const tests = checkedFile(red.cwd, head, suite)
+    let tests = checkedFile(red.cwd, head, suite)
     const original = join(red.cwd, source)
     if (realpathSync(original) !== original) throw new Error('Unexpected source path')
     const before = readFileSync(original, 'utf8')
@@ -28,7 +28,8 @@ export async function verifiedTask(ledger: Ledger, task: string, session: string
     function check(number: number, code: string, diff: string) {
         const key = 'check-' + number
         const dep = number === 1 ? 'regression' : number === 2 ? 'check-1'
-            : number === 3 ? 'implement' : number === 4 ? 'implement-rework' : null
+            : number === 3 ? 'implement' : number === 4 ? 'implement-rework'
+            : number === 5 ? 'regression-rework' : null
         if (!dep) throw new Error('Unexpected check number')
         const step = ledger.addStep(task, { key, deps: [dep] })
         const digest = verificationDigest(tests.text, code)
@@ -66,7 +67,7 @@ export async function verifiedTask(ledger: Ledger, task: string, session: string
     const third = check(3, code.text, code.diff)
     if (!third.passed || third.action !== 'review') throw new Error('Attempt limit; operator decision required')
     const review = await run('review', [
-        '独立审查以下变更与验证证据。按流程必须追加回归测试，任务中的实现范围约束仅针对源文件。只有符合要求且无阻塞问题才在首行单独写 APPROVE，否则首行单独写 BLOCK，下一行说明原因。',
+        '独立审查以下变更与验证证据。按流程必须追加回归测试，任务中的实现范围约束仅针对源文件。只有符合要求且无阻塞问题才在首行单独写 APPROVE，否则首行单独写 BLOCK，下一行说明原因。如新增断言本身错误，请明确说明测试错误及期望值。',
         question, tests.diff, code.diff, third.evidence
     ].join('\n'), 'verified-diff', 'review')
     // Independent review: APPROVE accepts. A first-line BLOCK that carries a real
@@ -80,14 +81,26 @@ export async function verifiedTask(ledger: Ledger, task: string, session: string
         return lines[0]?.trim() === 'BLOCK' ? lines.slice(1).join('\n').trim() : null
     }
     let evidence = third, verdict = review
-    let implementKey = 'implement', checkKey = 'check-3', reviewKey = 'review'
+    let testKey = 'regression', implementKey = 'implement', checkKey = 'check-3', reviewKey = 'review'
     if (review.effective === fixed.effective) throw new Error('Independent review requires operator')
     const reason = blockReason(review.reply)
     if (reason !== null) {
         if (reason === '') throw new Error('Independent review requires operator')
+        // A bad assertion can make the correct fix fail. Only replace the new
+        // tests, in a fresh checkout with separate approval and a new red check.
+        if (/测试|断言|\b(?:tests?|assertions?)\b/i.test(reason)) {
+            testKey = 'regression-rework'
+            const corrected = await run('implement', [
+                '测试先行。只改 ' + suite + '。这是新副本，用 edit 在末尾追加纠正后的回归测试。保留原文件全部字节，禁止改实现。',
+                question, '独立审查意见：', reason, '上轮新增测试差异，纠正错误并保留有效覆盖：', tests.diff
+            ].join('\n'), 'review-tests', testKey)
+            if (!corrected.cwd || corrected.effective !== red.effective) throw new Error('Implementation binding changed')
+            tests = checkedFile(corrected.cwd, head, suite)
+            if (check(5, before, tests.diff).passed) throw new Error('No reproducible regression')
+        }
         const reworked = await run('implement', [
             '只修改 ' + source + '。不要编辑测试，调度器会复用首轮测试。禁止提交。',
-            question, '独立审查 BLOCK，理由：', reason, '前一轮实现差异：', code.diff
+            question, '独立审查 BLOCK，理由：', reason, '当前测试差异：', tests.diff, '前一轮实现差异：', code.diff
         ].join('\n'), 'review-blocked', 'implement-rework')
         if (!reworked.cwd || reworked.effective !== fixed.effective) throw new Error('Implementation binding changed')
         const reworkCode = checkedFile(reworked.cwd, head, source)
@@ -107,7 +120,7 @@ export async function verifiedTask(ledger: Ledger, task: string, session: string
         throw new Error('Independent review requires operator')
     }
     if (!ledger.acceptStep(task, 'verified', JSON.stringify({
-        check: evidence.attempt, reviewer: verdict.effective, implementKey, checkKey, reviewKey
+        check: evidence.attempt, reviewer: verdict.effective, testKey, implementKey, checkKey, reviewKey
     }))) {
         throw new Error('Cancelled')
     }
