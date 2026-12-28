@@ -1,3 +1,4 @@
+import { ApprovalNotGranted } from './dispatch'
 import { execFileSync } from 'node:child_process'
 import { existsSync, mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
@@ -96,6 +97,12 @@ test('restart resumes after quota wait, deduplicates results and stops on mismat
         await start()
         await start()
         expect(seen).toEqual(['review','plan','implement','review'])
+        for (let i = 0; i < 3; i++) {
+            await expect(dispatch(dir,'s',{ ...message,id:'deny'+i },repo,(home,args) => {
+                if (args[0] !== 'run') return call(home,args)
+                throw new ApprovalNotGranted('denied')
+            })).rejects.toThrow('denied')
+        }
         mismatch = true
         message.id = 'two'
         await expect(start()).rejects.toThrow('mismatch')

@@ -3317,6 +3317,19 @@ export class SyncEngine {
         return this.machineCache.getOrCreateMachine(id, metadata, runnerState, namespace)
     }
 
+    // Persist control messages for the native transcript and SSE only. Never dispatch to an agent.
+    phoneMessage(sessionId: string, text: string, localId?: string) {
+        const content = localId
+            ? { role: 'user', content: { type: 'text', text }, meta: { sentFrom: 'cli' } }
+            : { role: 'agent', content: { type: 'codex', data: { type: 'message', message: text } } }
+        const message = this.store.messages.addMessage(sessionId, content, localId)
+        if (localId) {
+            this.store.messages.markMessagesInvoked(sessionId, [localId], message.createdAt, { agentDelivered: false })
+            message.invokedAt = message.createdAt
+        }
+        this.eventPublisher.emit({ type: 'message-received', sessionId, message })
+    }
+
     async sendMessage(
         sessionId: string,
         payload: {
