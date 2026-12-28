@@ -4,8 +4,13 @@ import { catalog, resolveBinding, type HarnessRole } from '@/modules/harness/cat
 import { quota } from '@/modules/harness/quota'
 import { runLocal } from '@/modules/harness/run'
 
-// Only the controlling terminal can answer. Never consume approval from the model prompt.
+import { requestOperator } from '@/modules/harness/operator'
+
+// A resident worker has no tty. Keep approval separate from stdin in both modes.
 async function confirm(challenge: string) {
+    if (process.env.HAPI_RESIDENT_OPERATOR === '1') {
+        return JSON.parse(await requestOperator(challenge)).task
+    }
     try {
         // Fixed script only. The prompt travels over stdin, never argv, and is displayed only on the tty.
         return execFileSync('/bin/bash', ['--noprofile', '--norc', '-c', [

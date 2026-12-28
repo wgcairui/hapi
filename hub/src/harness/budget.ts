@@ -56,6 +56,9 @@ export class Budget {
     /**
      * Merge new samples. Only newer samples (by `sampledAt`) overwrite stored
      * ones, so a lagging/stale response cannot roll back fresher data.
+     * Samples with an equal timestamp for the same pool/window are accepted
+     * only when their used percent is higher, so a low-usage sample cannot
+     * reopen dispatch that a higher-usage sample already closed.
      * Invalid entries are ignored. In-flight reservations are untouched.
      */
     update(samples: WindowSample[]): void {
@@ -65,6 +68,13 @@ export class Budget {
             const state = this.pools.get(raw.pool) ?? { windows: new Map<string, WindowSample>(), inFlight: 0 }
             const previous = state.windows.get(raw.window)
             if (previous && raw.sampledAt < previous.sampledAt) continue
+            if (
+                previous &&
+                raw.sampledAt === previous.sampledAt &&
+                raw.usedPercent <= previous.usedPercent
+            ) {
+                continue
+            }
             state.windows.set(raw.window, { ...raw })
             this.pools.set(raw.pool, state)
         }
