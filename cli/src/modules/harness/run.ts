@@ -61,7 +61,7 @@ export async function runLocal(binding: ResolvedBinding, version: string, prompt
     }
     const session = randomUUID()
     const scope = { session, task: randomUUID(), operation: binding.role + '/' + binding.requested, version }
-    const gate = createGate(scope, Date.now() + 60_000)
+    const gate = createGate(scope, Date.now() + (process.env.HAPI_PHONE_CHANNEL ? 315_000 : 60_000))
     const source = await prepareWorkspace(process.cwd(), 'review')
     if (source.head !== version) throw new Error('Workspace changed')
     const response = await confirm(JSON.stringify({ ...scope, root: source.cwd, model: binding.id, prompt }))

@@ -150,6 +150,13 @@ export async function requestOperator(
     timeoutMs: number = 55_000,
 ): Promise<string> {
     const task = parseChallenge(challenge);
+    const channel = process.env.HAPI_PHONE_CHANNEL
+    if (channel && dir === DEFAULT_DIR) {
+        if (!isUuid(channel)) throw new Error('Invalid phone channel')
+        assertPrivateDir(dir)
+        dir = join(dir, channel)
+        timeoutMs = 310_000
+    }
     assertPrivateDir(dir);
     const requestPath = join(dir, `${task}.request`);
     const answerPath = join(dir, `${task}.answer`);

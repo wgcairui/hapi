@@ -1,3 +1,5 @@
+import { openPhone } from './phone'
+import { processPhone } from './phoneWorker'
 import { existsSync, lstatSync, readFileSync, renameSync, writeFileSync } from 'node:fs'
 import { homedir } from 'node:os'
 import { join } from 'node:path'
@@ -58,8 +60,16 @@ if (import.meta.main) {
     process.umask(0o077)
     process.env.HAPI_RESIDENT_OPERATOR = '1'
     const home = join(homedir(), '.hapi-personal')
+    const phone = openPhone(home)
+    if (phone) {
+        const old = phone.store.current(phone.config.session)
+        if (old && old.state !== 'queued') {
+            phone.store.move(old.id,old.state,'failed','调度器重启，任务中断。请核查，未自动重试。',Date.now())
+        }
+    }
     for (;;) {
         try {
+            if (phone) await processPhone(home, phone)
             await poll(home)
         } catch {
             // A missing message or temporarily unavailable Hub must not consume the registration.

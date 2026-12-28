@@ -2,7 +2,7 @@
 
 [实施与验收清单](tasks.md) · [远程接入方案](remote.md) · [上游基线 1d8557f](https://github.com/tiann/hapi/tree/1d8557fed8a7ad7e8001f4e95f51da7bedb22dc1)
 
-本目录记录 Fork 的开发计划。[本机角色派单、隔离与个人额度](harness-acceptance.md)已可用，[个人 Hub 调度脚本](dispatch.md)支持从指定消息按风险、角色和额度选模，仍需本机逐步审批。[常驻调度](resident-dispatch.md)可自动认领本机登记的手机回归任务。首版目标是在 iPhone 发起一个仓库任务，由 Mac 使用智谱和 ChatGPT 订阅完成调查、实施与独立审查。普通模型遇到阻碍时可请求高级模型给方案，完成后交回原实施者。MiniMax M Plan 可选，缺少该订阅不阻塞首版。
+本目录记录 Fork 的开发计划。[本机角色派单、隔离与个人额度](harness-acceptance.md)已可用，[个人 Hub 调度脚本](dispatch.md)支持从指定消息按风险、角色和额度选模，仍需本机逐步审批。[常驻调度](resident-dispatch.md)可自动认领本机登记的手机回归任务。[手机调度专用会话](phone-control.md)支持在预设项目中直接派单、远程操作授权和验收，可信项目可自动批准指定模型的只读步骤。首版目标是在 iPhone 发起一个仓库任务，由 Mac 使用智谱和 ChatGPT 订阅完成调查、实施与独立审查。普通模型遇到阻碍时可请求高级模型给方案，完成后交回原实施者。MiniMax M Plan 可选，缺少该订阅不阻塞首版。
 
 ## 复用边界
 

@@ -81,6 +81,8 @@ async function main(session: string, marker: string) {
     await dispatch(home, session, message, process.cwd(), invoke)
 }
 
+export class ApprovalNotGranted extends Error {}
+
 export async function dispatch(home: string, session: string, message: { id: string, text: string },
     directory: string, invoke: (home: string, args: string[], input?: string) => unknown, verified?: { source: string, head: string },
     onTask?: (id: string, state: string) => void) {
@@ -131,8 +133,15 @@ export async function dispatch(home: string, session: string, message: { id: str
             let result: z.infer<typeof receipt>
             try {
                 const instruction = verified ? '如需业务决定或额外权限，请首行仅写 BUSINESS 或 PERMISSION 并说明阻塞，不得自行解决。\n' : ''
-                result = receipt.parse(invoke(home, ['run', action, head, binding], instruction + prompt))
-            } catch {
+                result = receipt.parse(await invoke(home, ['run', action, head, binding], instruction + prompt))
+            } catch (error) {
+                if (error instanceof ApprovalNotGranted) {
+                    ledger.db.transaction(() => {
+                        ledger.noteStop(attempt.id, 'not-approved')
+                        ledger.failAttempt(attempt.id)
+                    }).immediate()
+                    throw error
+                }
                 ledger.noteStop(attempt.id, 'executor-error-or-unconfirmed')
                 throw new Error('Unconfirmed execution. Inspect receipts before retrying')
             }

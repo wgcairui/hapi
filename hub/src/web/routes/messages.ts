@@ -1,11 +1,29 @@
+import { openPhone, describe, receivePhone } from '../../harness/phone'
 import { Hono } from 'hono'
 import { MessagesQuerySchema, QueuedStateRequestSchema, SendMessageRequestSchema } from '@hapi/protocol'
 import type { SyncEngine } from '../../sync/syncEngine'
 import type { WebAppEnv } from '../middleware/auth'
 import { requireSessionFromParam, requireSyncEngine } from './guards'
 
-export function createMessagesRoutes(getSyncEngine: () => SyncEngine | null): Hono<WebAppEnv> {
+export function createMessagesRoutes(getSyncEngine: () => SyncEngine | null, home?: string): Hono<WebAppEnv> {
     const app = new Hono<WebAppEnv>()
+
+    const phone = home ? openPhone(home) : undefined
+    let last = ''
+    if (phone) {
+        const { session } = phone.config
+        setInterval(() => {
+            try {
+                const engine = getSyncEngine()
+                if (!engine?.getSession(session)?.active) return
+                const job = phone.store.current(session)
+                if (!job) return
+                const status = describe(job)
+                if (last !== status) engine.phoneMessage(session, status)
+                last = status
+            } catch { /* Retry transient database failures on the next tick. */ }
+        }, 2000).unref()
+    }
 
     app.get('/sessions/:id/messages', async (c) => {
         const engine = requireSyncEngine(c, getSyncEngine)
@@ -153,6 +171,18 @@ export function createMessagesRoutes(getSyncEngine: () => SyncEngine | null): Ho
         // Require text or attachments
         if (!parsed.data.text && (!parsed.data.attachments || parsed.data.attachments.length === 0)) {
             return c.json({ error: 'Message requires text or attachments' }, 400)
+        }
+
+        if (phone && sessionId === phone.config.session) {
+            const { text, localId, attachments, scheduledAt } = parsed.data
+            if (!text || !localId || attachments?.length || scheduledAt != null || c.req.param('id') !== sessionId) {
+                return c.json({ error: 'Expected direct phone command' }, 400)
+            }
+            engine.phoneMessage(sessionId, text, localId)
+            const reply = receivePhone(phone.config, phone.store, text, localId)
+            engine.phoneMessage(sessionId, reply)
+            last = reply
+            return c.json({ ok: true })
         }
 
         await engine.sendMessage(sessionId, {
