@@ -8,11 +8,14 @@ import { Budget, refreshBudget } from './budget'
 import { Ledger } from './ledger'
 import { Router, type Candidate } from './router'
 import { Escalation } from './escalation'
-import { verifiedTask } from './verified'
+import { parsePlan, parseReview, verifiedTask } from './verified'
 import { intake, invoke, samples } from './runner'
 
 const rawModels = z.array(z.object({ executor: z.string(), provider: z.string(), id: z.string(), displayName: z.string() }))
 const receipt = z.object({ effective: z.string(), reply: z.string().min(1), head: z.string(), cwd: z.string().optional() })
+const selection = z.object({model:z.enum(['flash','5.4']),note:z.string().max(500)}).strict()
+type Decision = z.infer<typeof selection>
+const upgrade = 'glm-5.4'
 const flash = 'glm-5.3-flash'
 
 export function candidates(raw: unknown): Candidate[] {
@@ -21,6 +24,9 @@ export function candidates(raw: unknown): Candidate[] {
     const result: Candidate[] = []
     if (models.some(m => m.executor === 'pi' && m.provider === 'zai-coding-cn' && m.id === flash)) {
         result.push({ id: flash, priority: 0, pool: 'pi', authorized: true, roles: ['inspect', 'implement'] })
+    }
+    if (models.some(m => m.executor === 'pi' && m.provider === 'zai-coding-cn' && m.id === upgrade)) {
+        result.push({id:upgrade,priority:1,pool:'pi',authorized:true,roles:['implement']})
     }
     for (const [family, roles] of [['luna', ['inspect', 'review']], ['astra', ['plan']]] as const) {
         const match = resolveCodexModelFamily('latest:' + family, native)
@@ -93,11 +99,18 @@ async function main(session: string, marker: string) {
     await dispatch(home, session, message, process.cwd(), invoke)
 }
 
+function parseStop(role:string, reply:string) {
+    try {
+        const value = role === 'plan' ? parsePlan(reply) : parseReview(reply)
+        return ['permission','business','evidence'].includes(value.kind) ? value.kind + ' · ' + value.reason : null
+    } catch { return '模型回执格式无效。是否要求重新提供结构化结果？' }
+}
+
 export class ApprovalNotGranted extends Error {}
 
 export async function dispatch(home: string, session: string, message: { id: string, text: string },
     directory: string, invoke: (home: string, args: string[], input?: string) => unknown, verified?: { source: string, head: string },
-    onTask?: (id: string, state: string) => void) {
+    onTask?: (id: string, state: string) => void, decide?: (reason:string) => Promise<Decision>) {
     const budget = new Budget()
     const router = new Router()
     const root = realpathSync(directory)
@@ -112,12 +125,27 @@ export async function dispatch(home: string, session: string, message: { id: str
         const scope = JSON.stringify({ root, head, text: message.text, verified })
         if (verified && ledger.getStep(task.id, 'operator-decision')) throw new Error('Pending operator decision')
         let models: Candidate[] | undefined
+        let selected: Decision | undefined
         let previous: string[] = []
-        async function run(role: string, prompt: string, trigger = 'role', key = role) {
+        async function run(role: string, prompt: string, trigger = 'role', key = role): Promise<z.infer<typeof receipt>> {
             if (realpathSync(root) !== root || git(root, 'rev-parse', 'HEAD') !== head) throw new Error('Workspace changed')
             const step = ledger.addStep(task.id, { key, deps: previous, payload: scope })
             if (step.payload !== scope) throw new Error('Task version or directory changed')
             previous = [key]
+            const gate = 'decision-' + key
+            if (decide && key === 'implement-rework' && !selected && !ledger.getStep(task.id,gate)) {
+                const review = receipt.parse(JSON.parse(ledger.getStep(task.id,'review')!.result!))
+                ledger.addStep(task.id,{key:gate,payload:'独立审查要求返工，可升级到 GLM-5.4。\n' + parseReview(review.reply).reason.slice(0,600)})
+            }
+            const pending = ledger.getStep(task.id,gate)
+            if (pending) {
+                if (pending.status === 'accepted') selected = selection.parse(JSON.parse(pending.result!))
+                else {
+                    if (!decide) throw new Error('Pending operator decision')
+                    selected = selection.parse(await decide(pending.payload!))
+                    if (!ledger.acceptStep(task.id,gate,JSON.stringify(selected))) throw new Error('Cancelled')
+                }
+            }
             if (step.status === 'accepted') return receipt.parse(JSON.parse(step.result!))
             if (!models) {
                 const ready = (list: Candidate[]) => verified
@@ -126,7 +154,9 @@ export async function dispatch(home: string, session: string, message: { id: str
                 models = await queryWithBackoff(() => candidates(invoke(home, ['models'])), ready).catch(() => [])
                 if (!ready(models)) throw new Error('Model discovery failed')
             }
-            const relevant = models.filter(m => m.roles.includes(role))
+            const targetId = selected?.model === '5.4' ? upgrade : flash
+            const relevant = models.filter(m => m.roles.includes(role) && (role !== 'implement' || m.id === targetId))
+            if (!relevant.length) throw new Error('Model discovery failed')
             let fresh = new Set<string>()
             await refreshBudget(budget, async () => {
                 const windows = await queryWithBackoff(() => samples(invoke(home, ['quota'])),
@@ -136,7 +166,7 @@ export async function dispatch(home: string, session: string, message: { id: str
             }, false, true)
             const now = Date.now()
             const expert = role === 'plan'
-            const choice = router.choose(role, models, now, pool => {
+            const choice = router.choose(role, relevant, now, pool => {
                 const value = fresh.has(pool) ? budget.remaining(pool, now) : null
                 return value === null ? null : value / 100
             }, expert)
@@ -154,8 +184,22 @@ export async function dispatch(home: string, session: string, message: { id: str
             const action = role === 'inspect' ? 'review' : role
             let result: z.infer<typeof receipt>
             try {
-                const instruction = verified ? '如需业务决定或额外权限，请首行仅写 BUSINESS 或 PERMISSION 并说明阻塞，不得自行解决。\n' : ''
-                result = receipt.parse(await invoke(home, ['run', action, head, binding], instruction + prompt))
+                const instruction = verified && role === 'implement'
+                    ? '只在指定文件执行本轮操作。如需额外权限或业务决定，首行写 PERMISSION 或 BUSINESS。\n' : ''
+                const note = selected?.note ? '\n操作员补充（不扩大文件或工具权限）：' + selected.note : ''
+                const raw = await invoke(home, ['run', action, head, binding], instruction + prompt + note)
+                const clean = z.object({status:z.literal('timeout-clean'),head:z.literal(head),
+                    effective:z.literal(target.id),cwd:z.string().min(1)}).strict().safeParse(raw)
+                if (clean.success && target.pool === 'pi' && verified && decide) {
+                    ledger.db.transaction(() => {
+                        ledger.noteStop(attempt.id,'timeout-clean')
+                        ledger.failAttempt(attempt.id)
+                        ledger.addStep(task.id,{key:gate,payload:'执行器已超时退出，隔离副本无改动。可选择模型重试一次。'})
+                    }).immediate()
+                    if (pending) throw new ApprovalNotGranted('Retry exhausted')
+                    return run(role,prompt,'timeout-retry',key)
+                }
+                result = receipt.parse(raw)
             } catch (error) {
                 if (error instanceof ApprovalNotGranted) {
                     ledger.db.transaction(() => {
@@ -177,6 +221,17 @@ export async function dispatch(home: string, session: string, message: { id: str
                 throw new Error('Acknowledgement is not a result')
             }
             const blocker = result.reply.trim().split(/\r?\n/)[0]?.trim()
+            const structured = role === 'implement' ? null : parseStop(role,result.reply)
+            if (verified && decide && (structured || blocker === 'BUSINESS' || blocker === 'PERMISSION')) {
+                const reason = structured ?? result.reply
+                ledger.db.transaction(() => {
+                    ledger.noteStop(attempt.id,'operator-required')
+                    ledger.failAttempt(attempt.id)
+                    ledger.addStep(task.id,{key:gate,payload:reason.slice(0,800)})
+                }).immediate()
+                if (pending) throw new Error('Retry exhausted')
+                return run(role,prompt,'operator-resume',key)
+            }
             if (verified && (blocker === 'BUSINESS' || blocker === 'PERMISSION')) {
                 const kind = blocker === 'BUSINESS' ? 'business' : 'permission'
                 ledger.db.transaction(() => {

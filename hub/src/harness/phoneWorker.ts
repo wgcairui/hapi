@@ -1,3 +1,5 @@
+import { taskCost, type TaskCostReport } from './cost'
+import { parseReview } from './verified'
 import { randomBytes } from 'node:crypto'
 import { execFileSync } from 'node:child_process'
 import { join } from 'node:path'
@@ -70,10 +72,17 @@ export async function processPhone(home: string, channel: Channel, options?: Pro
             }
             return true
         }
+        async function decide(reason: string) {
+            move('running','waiting','决策请求 · ' + label + '\n' + reason + '\n选择后续实施模型并补充说明。继续不授予任何写权限。',nonce())
+            await wait('waiting','approved')
+            const choice = JSON.parse(current().detail)
+            move('approved','running','已收到决策，重新核对额度和工作区。')
+            return choice
+        }
         const runDispatch = () => dispatch(home,session,{id,text:cmd.question},directory,
             (base,args,input) => args[0] === 'run'
                 ? phoneInvoke(base,directory,args,input!,authorize) : invoke(base,args,input,directory),
-            {source,head}, value => { task = value })
+            {source,head}, value => { task = value }, decide)
         // 审批超时（Decision missing）时 ApprovalNotGranted 已释放该次尝试，
         // 已接受的步骤在台账里复用；重新调用 dispatch 对同一任务自动重申请一次新码。
         // 用户拒绝（Denied）不重试。
@@ -108,9 +117,15 @@ export async function processPhone(home: string, channel: Channel, options?: Pro
                 return tests.diff + code.diff
             }
             const diff = changes()
-            const review = result(reviewKey).reply.slice(0,500)
+            const verdict = parseReview(result(reviewKey).reply)
+            if (verdict.kind !== 'approve') throw new Error('Independent review requires operator')
+            const review = '通过 ' + verdict.reason.slice(0,500)
+            const cost: TaskCostReport = JSON.parse(taskCost(ledger.db,task))
+            const usage = '\n已确认调用 ' + cost.confirmedCalls + ' 次 · ' + Math.round((cost.elapsedMs ?? 0)/1000) + ' 秒（含等待）' +
+                '\n' + Object.entries(cost.callsByModel).map(([m,n]) => m + ' × ' + n).join(' · ') +
+                '\n派单前观测余量（非计费）' + cost.quotaObservations.map(q => q.pool + ' ' + q.firstPercent + '%→' + q.lastPercent + '%').join(' · ')
             const count = checks.evidence.match(/\d+ pass/)?.[0]
-            move('running','review',summary + '\n测试通过 ' + count + ' · 独立审查 ' + review +
+            move('running','review',summary + '\n测试通过 ' + count + ' · 独立审查 ' + review + usage +
                 '\n' + diff.slice(0,4500) + (diff.length > 4500 ? '\n（差异已截断）' : ''),nonce())
             // 验收超时换新码一次；再次超时按验收超时失败，用户拒绝不存在于验收阶段。
             for (let recode = 0; ; recode++) {
@@ -127,7 +142,7 @@ export async function processPhone(home: string, channel: Channel, options?: Pro
                 }
             }
             if (changes() !== diff || !ledger.complete(task)) throw new Error('Acceptance failed')
-            move('accepting','completed',summary + '\n已验收，改动保留在隔离工作树，未提交。')
+            move('accepting','completed',summary + usage + '\n已验收，改动保留在隔离工作树，未提交。')
         } finally { ledger.close() }
     } catch (error) {
         const row = store.current(session)
@@ -135,6 +150,8 @@ export async function processPhone(home: string, channel: Channel, options?: Pro
         const reason = error instanceof Error ? error.message : ''
         const detail = reason === 'Waiting for fresh quota' ? '额度查询重试后仍缺少有效快照，请检查连接。' :
             reason.startsWith('Waiting for') ? '额度暂不可用，任务已停止' :
+            reason === 'Retry exhausted' ? '同一步骤再次阻塞，已停止。请核查后重新派单。' :
+            reason.startsWith('Malformed ') ? '模型回执格式错误，无法确认结果。' :
             reason === 'Decision missing' ? '审批超时，重试后仍未获得审批，任务已停止' :
             reason === 'Denied' ? '审批被拒绝，任务已停止' :
             reason === 'Acceptance decision missing' ? '验收超时，已换新码仍未验收，任务已停止' :

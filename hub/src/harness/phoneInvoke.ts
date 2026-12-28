@@ -1,5 +1,5 @@
 import { randomUUID } from 'node:crypto'
-import { mkdir, open, readFile, readdir, rm } from 'node:fs/promises'
+import { mkdir, link, writeFile, readFile, readdir, rm } from 'node:fs/promises'
 import { join } from 'node:path'
 
 const UUID = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i
@@ -102,12 +102,10 @@ export async function phoneInvoke(
         if (current !== join(dir, challenge.task + '.request') || await readFile(current, 'utf8') !== raw) {
             throw new Error('Original request is no longer valid')
         }
-        const handle = await open(join(dir, challenge.task + '.answer'), 'wx', 0o600)
-        try {
-            await handle.write(JSON.stringify({ task: challenge.task, decision }))
-        } finally {
-            await handle.close()
-        }
+        // Publish the complete answer atomically. link fails if an answer exists.
+        const temp = join(dir, challenge.task + '.pending')
+        await writeFile(temp, JSON.stringify({ task: challenge.task, decision }), {flag:'wx',mode:0o600})
+        await link(temp,join(dir,challenge.task + '.answer'))
         const stdout = await new Response(proc.stdout).text()
         const code = await proc.exited
         if (code !== 0) throw new Error('Harness CLI failed with exit code ' + code)

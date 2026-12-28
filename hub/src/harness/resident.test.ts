@@ -53,9 +53,10 @@ for (const mode of ['pass','fail','blocked']) {
             const start = () => verifiedTask(ledger,task,'s',head,'x.ts','fix x',async (role,prompt,_,key) => {
                 calls.push(key)
                 if (key === 'plan') expect(prompt).toContain('Expected: 2')
+                if (key === 'review') expect(prompt).toContain('"kind":"…"')
                 ledger.addStep(task,{key})
                 ledger.acceptStep(task,key)
-                return {effective:role,reply: mode === 'blocked' ? 'BLOCK' : 'APPROVE',cwd:key==='regression'?root:root+'-repair'}
+                return {effective:role,reply: key === 'plan' ? '{"kind":"plan","reason":"在边界处补齐处理"}' : mode === 'blocked' ? '{"kind":"permission","reason":"缺少审查所需权限"}' : '{"kind":"approve","reason":"变更与证据一致"}',cwd:key==='regression'?root:root+'-repair'}
             })
             if (mode === 'pass') await start()
             else await expect(start()).rejects.toThrow(mode === 'fail' ? 'Attempt limit' : 'Independent review')

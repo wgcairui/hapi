@@ -3,7 +3,7 @@ import { existsSync, lstatSync, readFileSync } from 'node:fs'
 import { join } from 'node:path'
 import { z } from 'zod'
 import { parsePhone } from './phonePolicy'
-import { PhoneStore, type PhoneJob } from './phoneStore'
+import { PhoneStore, DECISION_PREFIX, type PhoneJob } from './phoneStore'
 import { sourcePath } from './verify'
 
 const configSchema = z.object({
@@ -32,7 +32,11 @@ export function describe(job: PhoneJob | null) {
     if (!job) return '暂无任务。发送「派单 项目 模块 任务描述」'
     const title = '调度 ' + job.id.slice(0,8) + ' · '
     switch (job.state) {
-        case 'waiting': return title + job.detail + '\n5 分钟内回复「批准 ' + job.code + '」或「拒绝 ' + job.code + '」'
+        case 'waiting':
+            if (job.detail.startsWith(DECISION_PREFIX)) {
+                return title + job.detail + '\n5 分钟内回复「继续 ' + job.code + ' flash或5.4 补充说明（可选，最多500字符）」或「拒绝 ' + job.code + '」'
+            }
+            return title + job.detail + '\n5 分钟内回复「批准 ' + job.code + '」或「拒绝 ' + job.code + '」'
         case 'review': return title + job.detail + '\n5 分钟内回复「验收 ' + job.code + '」以完成任务（不提交代码）'
         case 'denied': return title + '已拒绝，停止执行'
         case 'queued': return title + '已排队'
@@ -49,6 +53,10 @@ export function receivePhone(config: PhoneConfig, store: PhoneStore, text: strin
         if (cmd.kind === 'create') {
             if (!localId || !config.projects.some(p => p.project === cmd.project && p.module === cmd.module)) return '项目或模块未登记，或缺少消息编号'
             store.create(session, localId, JSON.stringify(cmd), Date.now())
+        } else if (cmd.kind === 'continue') {
+            if (!store.decideContinue(session, cmd.code, cmd.model, cmd.note, Date.now())) {
+                return '操作未生效，请发送「状态」核对当前请求'
+            }
         } else if (cmd.kind !== 'status' && !store.decide(session, cmd.code, cmd.kind, Date.now())) {
             return '操作未生效，请发送「状态」核对当前请求'
         }

@@ -24,6 +24,9 @@ export const TERMINAL_STATES: readonly PhoneJobState[] = ['completed', 'failed',
 
 const CODE_TTL_MS = 5 * 60 * 1000
 
+/** Marking detail of a waiting job that requires a 决策请求 continue command. */
+export const DECISION_PREFIX = '决策请求'
+
 export interface PhoneJob {
     id: string
     session: string
@@ -171,9 +174,9 @@ export class PhoneStore {
         return this.db.transaction((): boolean => {
             const row = this.db
                 .query(
-                    `SELECT id, state, code_at FROM phone_job WHERE session = ? AND code = ?`,
+                    `SELECT id, state, code_at, detail FROM phone_job WHERE session = ? AND code = ?`,
                 )
-                .get(session, code) as { id: string; state: PhoneJobState; code_at: number } | null
+                .get(session, code) as { id: string; state: PhoneJobState; code_at: number; detail: string } | null
             if (!row || row.code_at === null) return false
             if (now < row.code_at || now - row.code_at >= CODE_TTL_MS) return false
             let next: PhoneJobState
@@ -182,6 +185,7 @@ export class PhoneStore {
                 next = 'accepting'
             } else {
                 if (row.state !== 'waiting') return false
+                if (decision === 'approve' && row.detail.startsWith(DECISION_PREFIX)) return false
                 next = decision === 'approve' ? 'approved' : 'denied'
             }
             const changed = this.db
@@ -190,6 +194,42 @@ export class PhoneStore {
                      WHERE id = ? AND state = ? AND code = ?`,
                 )
                 .run(next, now, row.id, row.state, code)
+            return changed.changes === 1
+        }).immediate()
+    }
+
+    /**
+     * 决策请求 continue: atomically verify session + code + TTL + waiting state with a
+     * `决策请求` detail, then clear the code, move to approved and store the
+     * JSON decision detail. Ordinary write approvals cannot use this path.
+     */
+    decideContinue(
+        session: string,
+        code: string,
+        model: 'flash' | '5.4',
+        note: string,
+        now: number,
+    ): boolean {
+        return this.db.transaction((): boolean => {
+            const row = this.db
+                .query(
+                    `SELECT id, state, detail, code_at FROM phone_job WHERE session = ? AND code = ?`,
+                )
+                .get(session, code) as {
+                id: string
+                state: PhoneJobState
+                detail: string
+                code_at: number
+            } | null
+            if (!row || row.code_at === null) return false
+            if (now < row.code_at || now - row.code_at >= CODE_TTL_MS) return false
+            if (row.state !== 'waiting' || !row.detail.startsWith(DECISION_PREFIX)) return false
+            const changed = this.db
+                .query(
+                    `UPDATE phone_job SET state = 'approved', detail = ?, code = NULL, code_at = NULL, updated = ?
+                     WHERE id = ? AND state = 'waiting' AND code = ?`,
+                )
+                .run(JSON.stringify({ model, note }), now, row.id, code)
             return changed.changes === 1
         }).immediate()
     }
