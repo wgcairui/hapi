@@ -121,3 +121,18 @@ extension APIClient {
         )
     }
 }
+
+/// Current resident job for an authenticated, explicitly configured control session.
+public struct PhoneStatus: Codable, Sendable, Equatable {
+    public let enabled: Bool
+    public let state: String
+    public let detail: String
+    public let code: String?
+    public let id: String?
+}
+
+extension APIClient {
+    public func phoneStatus(sessionId: String) async throws -> PhoneStatus {
+        try await request(.get, "/api/sessions/\(encodePathComponent(sessionId))/phone")
+    }
+}

@@ -25,6 +25,25 @@ export function createMessagesRoutes(getSyncEngine: () => SyncEngine | null, hom
         }, 2000).unref()
     }
 
+    // Direct read for the native approval panel, independent of transcript paging/SSE.
+    app.get('/sessions/:id/phone', (c) => {
+        const engine = requireSyncEngine(c, getSyncEngine)
+        if (engine instanceof Response) return engine
+        const result = requireSessionFromParam(c, engine)
+        if (result instanceof Response) return result
+        c.header('Cache-Control', 'no-store')
+        if (!phone || result.sessionId !== phone.config.session || c.req.param('id') !== result.sessionId) {
+            return c.json({ enabled: false, state: 'disabled', detail: '' })
+        }
+        const job = phone.store.current(result.sessionId)
+        const expired = job?.code && Date.now() - job.updated >= 300_000
+        return c.json({
+            enabled: true, state: job?.state ?? 'idle', id: job?.id,
+            code: expired || !result.session.active ? null : job?.code,
+            detail: expired ? '操作已过期' : (job?.code ? job.detail : describe(job))
+        })
+    })
+
     app.get('/sessions/:id/messages', async (c) => {
         const engine = requireSyncEngine(c, getSyncEngine)
         if (engine instanceof Response) {
