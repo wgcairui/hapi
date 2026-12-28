@@ -239,3 +239,12 @@ test('PHONE-12: equal timestamps keep the higher usedPercent for the same pool/w
     expect(b.remaining('free', 6000)).toBe(60)
     expect(b.acquire('free', false, 6000)).not.toBeNull()
 })
+
+test('SIM-TTL2: non-finite ttlMs must disable samples entirely', () => {
+    const b = new Budget(Number.NaN, 0, 5)
+    // Valid sample, normal now: a non-finite TTL must not let anything pass.
+    b.update([sample({ usedPercent: 0, sampledAt: 1000, resetsAt: 999999 })])
+    expect(b.remaining('free', 1500)).toBeNull()
+    expect(b.acquire('free', false, 1500)).toBeNull()
+    expect(b.acquire('free', true, 1500)).toBeNull()
+})
