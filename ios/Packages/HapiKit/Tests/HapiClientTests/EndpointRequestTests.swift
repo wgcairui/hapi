@@ -18,6 +18,16 @@ struct EndpointRequestTests {
         request?.httpBody.flatMap { String(data: $0, encoding: .utf8) }
     }
 
+    @Test func phoneDecisionIsBoundToSessionAndJob() async throws {
+        let harness = try makeHarness(jwt: freshJWT())
+        await harness.performer.enqueue(json: #"{"enabled":true,"state":"waiting","id":"job","detail":"Write test","code":"a1b2c3d4"}"#)
+        let result = try await harness.client.phoneStatus(sessionId: "s 1")
+        #expect(result.id == "job")
+        #expect(result.code == "a1b2c3d4")
+        let request = await harness.performer.requests.first
+        #expect(request?.url?.absoluteString == "\(testHubURLString)/api/sessions/s%201/phone")
+    }
+
     @Test func messagesPageWithBeforeCursor() async throws {
         let token = freshJWT()
         let harness = try makeHarness(jwt: token)

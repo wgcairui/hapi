@@ -39,6 +39,10 @@ test('only a direct, authorized control session can create, decide and accept; c
         const job = store.claim(Date.now())!
         expect(store.claim(Date.now())).toBeNull()
         store.move(job.id,'running','waiting','write',Date.now(),'acbd0123')
+        const card = await app.request('/sessions/phone/phone')
+        expect(card.headers.get('Cache-Control')).toBe('no-store')
+        expect(await card.json()).toEqual({enabled:true,state:'waiting',code:'acbd0123',detail:'write',id:job.id})
+        expect(await (await app.request('/sessions/other/phone')).json()).toEqual({enabled:false,state:'disabled',detail:''})
         await post('phone','批准 12341234','d')
         expect(store.current('phone')?.state).toBe('waiting')
         await post('phone','批准 acbd0123','e')

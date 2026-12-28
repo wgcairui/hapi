@@ -133,7 +133,11 @@ struct ChatView: View {
             ChatReconnectOverlay(model: model)
         }
         .safeAreaInset(edge: .top, spacing: 0) {
-            ChatWarningBanner(model: model)
+            VStack(spacing: 0) {
+                ChatWarningBanner(model: model)
+                PhoneDispatchPanel(api: session.api, sessionId: sessionId)
+                    .id(sessionId)
+            }
         }
         // Toast overlays the thread; applying it before the bottom inset
         // anchors it just above the composer instead of on top of it.
