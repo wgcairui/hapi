@@ -23,14 +23,45 @@ ${writable ? '(allow file-write* (subpath (param "ROOT"))) (deny file-write* (su
         ...(auth ? ['-D', 'AUTH=' + auth] : []), '-p', profile]
 }
 
+export function isTimeout(err: unknown): boolean {
+    if (!(err instanceof Error)) return false
+    const e = err as Error & {killed?: boolean, signal?: string}
+    // execFile's timeout kills the child; the callback only runs after exit, so
+    // killed + SIGTERM means the process was confirmed to have terminated.
+    return e.killed === true && e.signal === 'SIGTERM'
+}
+
+// Clean means the isolation worktree is byte-for-byte as prepared: no tracked
+// modification, no untracked file, and HEAD still at the prepared commit.
+// Any git failure (missing repo, lock, sandbox noise) counts as not clean.
+export async function worktreeClean(cwd: string, head: string): Promise<boolean> {
+    const git = (args: string[]) => new Promise<string>((resolve, reject) => {
+        execFile('/usr/bin/git', ['-C', cwd, ...args], {
+            timeout: 30_000, maxBuffer: 8 * 1024 * 1024, encoding: 'utf8'
+        }, (err, stdout) => err ? reject(err) : resolve(stdout))
+    })
+    try {
+        const porcelain = await git(['status', '--porcelain', '--ignored', '--untracked-files=all'])
+        if (porcelain.trim()) return false
+        return (await git(['rev-parse', 'HEAD'])).trim() === head
+    } catch {
+        return false
+    }
+}
+
 function invoke(args: string[], cwd: string, env: NodeJS.ProcessEnv, prompt: string) {
     return new Promise<{stdout: string, stderr: string}>((resolve, reject) => {
+        let expired = false
         const child = execFile('/usr/bin/sandbox-exec', args, {
-            cwd, env, timeout: 300_000, maxBuffer: 8 * 1024 * 1024, encoding: 'utf8'
+            cwd, env, maxBuffer: 8 * 1024 * 1024, encoding: 'utf8'
         }, (err, stdout, stderr) => {
-            if (err) reject(new Error('Isolated executor failed'))
+            clearTimeout(timer)
+            if (err) reject(expired && child.signalCode === 'SIGTERM' ? err : new Error('Executor failed'))
             else resolve({ stdout, stderr })
         })
+        const timer = setTimeout(() => {
+            expired = child.kill('SIGTERM')
+        }, 300_000)
         child.stdin?.on('error', () => {}).end(prompt)
     })
 }
@@ -99,7 +130,19 @@ export async function runLocal(binding: ResolvedBinding, version: string, prompt
             : ['/opt/homebrew/bin/codex', 'exec', '--ignore-user-config', '--disable', 'multi_agent',
                 '--disable', 'shell_tool', '--ephemeral', '--skip-git-repo-check', '-s', 'read-only', '-m', binding.id, '-']
         const args = [...sandboxArgs(work.cwd, state, writable, auth), ...command]
-        const {stdout, stderr} = await invoke(args, work.cwd, env, prompt)
+        let result: {stdout: string, stderr: string}
+        try {
+            result = await invoke(args, work.cwd, env, prompt)
+        } catch (err) {
+            // Structured failure receipt: only for a confirmed timeout whose
+            // isolation worktree is completely unchanged. Everything else stays
+            // a closed failure; never auto-retry.
+            if (pi && isTimeout(err) && await worktreeClean(work.cwd, version)) {
+                return { status: 'timeout-clean' as const, head: work.head, effective: binding.id, cwd: work.cwd }
+            }
+            throw new Error('Isolated executor failed')
+        }
+        const {stdout, stderr} = result
         const effective = pi ? binding.id : /^model: (\S+)$/m.exec(stderr)?.[1]
         if (effective !== binding.id) throw new Error('Model mismatch')
         const reply = pi ? readPiResult(stdout, binding) : stdout.trim()

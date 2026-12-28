@@ -3,6 +3,7 @@ const ALIAS = /^[a-z][a-z0-9-]{0,31}$/
 export type PhoneCommand =
     | { kind: 'create'; project: string; module: string; question: string }
     | { kind: 'approve'; code: string }
+    | { kind: 'continue'; code: string; model: 'flash' | '5.4'; note: string }
     | { kind: 'deny'; code: string }
     | { kind: 'accept'; code: string }
     | { kind: 'status' }
@@ -27,6 +28,12 @@ export function parsePhone(text: string): PhoneCommand {
     if (action) {
         const kind = action[1] === '批准' ? 'approve' : action[1] === '拒绝' ? 'deny' : 'accept'
         return { kind, code: action[2]! }
+    }
+    const next = input.match(/^继续\s+([0-9a-f]{8})\s+(flash|5\.4)(?:\s+([\s\S]+))?$/)
+    if (next) {
+        const note = (next[3] ?? '').trim()
+        if (note.length > 500) throw new Error('补充说明需不超过 500 字符')
+        return { kind: 'continue', code: next[1]!, model: next[2] as 'flash' | '5.4', note }
     }
     if (input === '状态') return { kind: 'status' }
     throw new Error('无法识别的手机命令')

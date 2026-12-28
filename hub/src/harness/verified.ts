@@ -1,8 +1,53 @@
 import { readFileSync, realpathSync } from 'node:fs'
 import { join } from 'node:path'
+import { z } from 'zod'
 import { Escalation } from './escalation'
 import { checkedFile, sourcePath, verificationDigest, verify } from './verify'
 import type { Ledger } from './ledger'
+
+export const reviewKinds = ['approve', 'implementation', 'tests', 'evidence', 'business', 'permission'] as const
+export type ReviewKind = typeof reviewKinds[number]
+export type Review = { kind: ReviewKind, reason: string }
+export const planKinds = ['plan', 'business', 'permission'] as const
+export type PlanKind = typeof planKinds[number]
+export type Plan = { kind: PlanKind, reason: string }
+
+// Structured receipts: models answer with exactly one JSON object. Anything
+// else — prose, APPROVE/BLOCK lines, unknown kinds, extra fields, empty reasons
+// for blocking kinds — is rejected and stops for operator decision.
+function parseReceipt<T>(reply: string, schema: z.ZodType<T>, label: string): T {
+    let text = reply.trim()
+    const fence = /^```(?:json)?\s*([\s\S]*?)\s*```$/.exec(text)
+    if (fence) text = fence[1]!.trim()
+    let data: unknown
+    try {
+        data = JSON.parse(text)
+    } catch {
+        throw new Error('Malformed ' + label + ' receipt: not a JSON object')
+    }
+    const parsed = schema.safeParse(data)
+    if (!parsed.success) throw new Error('Malformed ' + label + ' receipt: ' + parsed.error.issues[0]?.message)
+    return parsed.data
+}
+
+const reviewSchema = z.object({ kind: z.enum(reviewKinds), reason: z.string() }).strict()
+    .superRefine((v, ctx) => {
+        if (v.kind !== 'approve' && v.reason.trim() === '')
+            ctx.addIssue({ code: 'custom', message: 'blocking receipt requires a non-empty reason' })
+    })
+const planSchema = z.object({ kind: z.enum(planKinds), reason: z.string() }).strict()
+    .superRefine((v, ctx) => {
+        if (v.kind !== 'plan' && v.reason.trim() === '')
+            ctx.addIssue({ code: 'custom', message: 'blocking receipt requires a non-empty reason' })
+    })
+
+export function parseReview(reply: string): Review {
+    return parseReceipt(reply, reviewSchema, 'review')
+}
+
+export function parsePlan(reply: string): Plan {
+    return parseReceipt(reply, planSchema, 'plan')
+}
 
 type Result = { effective: string, reply: string, cwd?: string }
 type Run = (role: string, prompt: string, trigger: string, key: string) => Promise<Result>
@@ -56,73 +101,75 @@ export async function verifiedTask(ledger: Ledger, task: string, session: string
     if (second.action !== 'consult' || !second.handoff || first.failure !== second.failure) {
         throw new Error('Inconsistent failure; operator required')
     }
-    const plan = await run('plan', '仅给出简短方案，不超过 150 字。相同回归测试在两个隔离目录均失败。请给出最小修复方案及边界，不执行工具。\n' +
-        second.handoff + '\n两次验证的末尾：\n' + first.evidence.slice(-1100) + '\n' + second.evidence.slice(-1100), 'two-failed-checks', 'plan')
+    const plan = await run('plan', [
+        '相同回归测试在两个隔离目录均失败。请给出最小修复方案及边界，不执行工具。本次为只读规划，不需要任何写权限或未来执行权限。',
+        '回复必须是且仅是一个 JSON 对象（无其他文本）：{"kind":"plan|business|permission","reason":"…"}。kind=plan 时 reason 为方案（不超过 150 字）；business=业务或需求阻塞；permission=缺少规划所需权限（只读规划通常不缺）。'
+    ].join('\n') + '\n' + second.handoff + '\n两次验证的末尾：\n' + first.evidence.slice(-1100) + '\n' + second.evidence.slice(-1100), 'two-failed-checks', 'plan')
+    const advice = parsePlan(plan.reply)
+    if (advice.kind !== 'plan') throw new Error('Planning blocked: ' + advice.kind + ' ' + advice.reason)
     const scope = '本次批准范围仅为 ' + source + '。测试已经在另一个工作树完成，由调度器自动合并验证。即使当前副本没有该测试，也绝对禁止复制、追加测试或创建文件。只改实现。'
     const fixed = await run('implement', [
         '只修改 ' + source + '。在全新基线上完成完整修复。禁止新增任何文件、脚本或修改测试，原始验证输出由调度器运行测试后提供，无需自行运行或申请命令权限。',
-        question, '失败证据及测试差异：', second.handoff, second.evidence.slice(-1100), '专家建议：', plan.reply, scope
+        question, '失败证据及测试差异：', second.handoff, second.evidence.slice(-1100), '专家建议：', advice.reason, scope
     ].join('\n'), 'expert-handoff', 'implement')
-    if (!fixed.cwd || fixed.effective !== red.effective) throw new Error('Implementation binding changed')
+    if (!fixed.cwd || fixed.effective === plan.effective) throw new Error('Implementation binding changed')
     const code = checkedFile(fixed.cwd, head, source)
     const third = check(3, code.text, code.diff)
     if (!third.passed || third.action !== 'review') throw new Error('Attempt limit; operator decision required')
     const context = '本次为只读差异审查，无需访问本地仓库。以下为调度器从提交 ' + head +
         ' 的隔离工作树采集的实际 git diff 和沙箱 bun test ' + suite + ' 输出。请基于这些证据审查，不要求执行者自行运行命令。'
+    const reviewInstruction = '回复必须是且仅是一个 JSON 对象（无其他文本、无代码块）：{"kind":"…","reason":"…"}。kind 取值：approve=符合要求且无阻塞问题；implementation=实现需返工；tests=新增回归测试需修正；evidence=证据不足以判断；business=业务或需求问题；permission=缺少审查所需权限。非 approve 必须在 reason 给出具体理由。'
     const review = await run('review', [
         context,
-        '独立审查以下变更与验证证据。按流程必须追加回归测试，任务中的实现范围约束仅针对源文件。只有符合要求且无阻塞问题才在首行单独写 APPROVE，否则首行单独写 BLOCK，下一行说明原因。若必须修改新增测试，第二行开头必须写 TEST: 并说明问题。其他意见不要写此标记。',
+        '独立审查以下变更与验证证据。按流程必须追加回归测试，任务中的实现范围约束仅针对源文件。' + reviewInstruction,
         question, tests.diff, code.diff, third.evidence
     ].join('\n'), 'verified-diff', 'review')
-    // Independent review: APPROVE accepts. A first-line BLOCK that carries a real
-    // reason (content beyond the BLOCK line) grants exactly one rework round with
-    // the actual reason and the previous round's diff; any other BLOCK — bare
-    // first-line BLOCK, non-APPROVE verdict, or a second BLOCK after rework —
-    // stops for operator decision.
-    const firstLine = (reply: string) => reply.trim().split(/\r?\n/)[0]?.trim() ?? ''
-    const blockReason = (reply: string) => {
-        const lines = reply.trim().split(/\r?\n/)
-        return lines[0]?.trim() === 'BLOCK' ? lines.slice(1).join('\n').trim() : null
-    }
+    // Structured receipts: approve accepts. implementation or tests grants
+    // exactly one rework round (tests additionally rerun the red regression in a
+    // fresh checkout with its own approval). evidence, business, permission,
+    // malformed receipts, and any second non-approve verdict stop for operator
+    // decision. The implementation model may be swapped for rework but review
+    // stays independent of both implementation rounds.
     let evidence = third, verdict = review
     let testKey = 'regression', implementKey = 'implement', checkKey = 'check-3', reviewKey = 'review'
-    if (review.effective === fixed.effective) throw new Error('Independent review requires operator')
-    const reason = blockReason(review.reply)
-    if (reason !== null) {
-        if (reason === '') throw new Error('Independent review requires operator')
+    if (review.effective === fixed.effective || review.effective === red.effective) throw new Error('Independent review requires operator')
+    const decision = parseReview(review.reply)
+    if (decision.kind === 'evidence' || decision.kind === 'business' || decision.kind === 'permission') {
+        throw new Error('Independent review requires operator: ' + decision.kind + ' ' + decision.reason)
+    }
+    if (decision.kind !== 'approve') {
+        const reason = decision.reason
         // A bad assertion can make the correct fix fail. Only replace the new
         // tests, in a fresh checkout with separate approval and a new red check.
-        if (/^TEST[:：]/.test(reason)) {
+        if (decision.kind === 'tests') {
             testKey = 'regression-rework'
             const corrected = await run('implement', [
                 '测试先行。只改 ' + suite + '。这是新副本，用 edit 在末尾追加纠正后的回归测试。保留原文件全部字节，禁止改实现。',
                 question, '独立审查意见：', reason, '上轮新增测试差异，纠正错误并保留有效覆盖：', tests.diff
             ].join('\n'), 'review-tests', testKey)
-            if (!corrected.cwd || corrected.effective !== red.effective) throw new Error('Implementation binding changed')
+            if (!corrected.cwd || corrected.effective === review.effective) throw new Error('Implementation binding changed')
             tests = checkedFile(corrected.cwd, head, suite)
             if (check(5, before, tests.diff).passed) throw new Error('No reproducible regression')
         }
         const reworked = await run('implement', [
             '只修改 ' + source + '。在全新基线上完成完整修复。禁止新增任何文件、脚本或修改测试，原始验证输出由调度器运行测试后提供，无需自行运行或申请命令权限。',
-            question, '独立审查 BLOCK，理由：', reason, '当前测试差异：', tests.diff, '前一轮实现差异：', code.diff, scope
+            question, '独立审查返工意见（' + decision.kind + '），理由：', reason, '当前测试差异：', tests.diff, '前一轮实现差异：', code.diff, scope
         ].join('\n'), 'review-blocked', 'implement-rework')
-        if (!reworked.cwd || reworked.effective !== fixed.effective) throw new Error('Implementation binding changed')
+        if (!reworked.cwd || reworked.effective === review.effective) throw new Error('Implementation binding changed')
         const reworkCode = checkedFile(reworked.cwd, head, source)
         evidence = check(4, reworkCode.text, reworkCode.diff)
         if (!evidence.passed || evidence.action !== 'review') throw new Error('Attempt limit; operator decision required')
         verdict = await run('review', [
-            context, '上次阻塞意见：', reason,
-            '独立审查以下变更与验证证据。按流程必须追加回归测试，任务中的实现范围约束仅针对源文件。只有符合要求且无阻塞问题才在首行单独写 APPROVE，否则首行写 BLOCK 并说明原因。',
+            context, '上次返工意见：', reason, reviewInstruction,
             question, tests.diff, reworkCode.diff, evidence.evidence
         ].join('\n'), 'verified-diff', 'review-rework')
-        if (verdict.effective === reworked.effective || firstLine(verdict.reply) !== 'APPROVE') {
+        const second = parseReview(verdict.reply)
+        if (verdict.effective === reworked.effective || verdict.effective === fixed.effective || second.kind !== 'approve') {
             throw new Error('Independent review requires operator')
         }
         implementKey = 'implement-rework'
         checkKey = 'check-4'
         reviewKey = 'review-rework'
-    } else if (firstLine(review.reply) !== 'APPROVE') {
-        throw new Error('Independent review requires operator')
     }
     if (!ledger.acceptStep(task, 'verified', JSON.stringify({
         check: evidence.attempt, reviewer: verdict.effective, testKey, implementKey, checkKey, reviewKey

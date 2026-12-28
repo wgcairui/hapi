@@ -55,7 +55,57 @@ test('only a direct, authorized control session can create, decide and accept; c
     } finally { db.close(); rmSync(home,{recursive:true,force:true}) }
 })
 
-test('control input is transcript history during CLI reconnect', async () => {
+test('决策请求 waiting jobs route 继续 and block plain approve', () => {
+    const home = mkdtempSync(join(tmpdir(), 'phone-'))
+    writeFileSync(join(home, 'phone.json'), JSON.stringify({
+        session: 'phone',
+        projects: [{ project: 'hapi', module: 'budget', directory: home, source: 'budget.ts' }],
+    }))
+    chmodSync(join(home, 'phone.json'), 0o600)
+    const { config, store, db } = openPhone(home)!
+    try {
+        store.create('phone', 'l1', 'p', Date.now() - 10000)
+        const job = store.current('phone')!
+        store.move(job.id, 'queued', 'running', '', Date.now() - 9000)
+        store.move(job.id, 'running', 'waiting', '决策请求 选择模型', Date.now() - 8000, 'abcd1234')
+        // describe shows the continue instruction
+        expect(receivePhone(config, store, '状态', 'a')).toContain('「继续 abcd1234 flash或5.4')
+        // plain approve is refused and does not consume the code
+        expect(receivePhone(config, store, '批准 abcd1234', 'b')).toContain('未生效')
+        expect(store.current('phone')!.state).toBe('waiting')
+        expect(store.current('phone')!.code).toBe('abcd1234')
+        // continue with model + note
+        const reply = receivePhone(config, store, '继续 abcd1234 5.4 用5.4继续', 'c')
+        expect(reply).toContain('已批准本次操作')
+        const done = store.current('phone')!
+        expect(done.state).toBe('approved')
+        expect(done.detail).toBe(JSON.stringify({ model: '5.4', note: '用5.4继续' }))
+        store.move(done.id, 'approved', 'completed', 'done', Date.now())
+        // continue without note
+        store.create('phone', 'l2', 'p', Date.now() - 1000)
+        const job2 = store.claim(Date.now())!
+        store.move(job2.id, 'running', 'waiting', '决策请求 x', Date.now(), '1234abcd')
+        expect(receivePhone(config, store, '继续 1234abcd flash', 'd')).toContain('已批准')
+        expect(store.current('phone')!.detail).toBe(JSON.stringify({ model: 'flash', note: '' }))
+        store.move(store.current('phone')!.id, 'approved', 'completed', 'done', Date.now())
+        // ordinary write approval still cannot use 继续
+        store.create('phone', 'l3', 'p', Date.now())
+        const job3 = store.claim(Date.now())!
+        store.move(job3.id, 'running', 'waiting', 'write', Date.now(), 'aaaabbbb')
+        expect(receivePhone(config, store, '状态', 'normal-status')).toContain('「批准 aaaabbbb」')
+        expect(receivePhone(config, store, '继续 aaaabbbb flash', 'e')).toContain('未生效')
+        expect(store.current('phone')!.state).toBe('waiting')
+        // deny is still allowed on a 决策请求 job
+        receivePhone(config, store, '拒绝 aaaabbbb', 'e2')
+        store.create('phone', 'l4', 'p', Date.now())
+        const job4 = store.claim(Date.now())!
+        store.move(job4.id, 'running', 'waiting', '决策请求 y', Date.now(), 'ccccdddd')
+        expect(receivePhone(config, store, '拒绝 ccccdddd', 'f')).toContain('已拒绝')
+        expect(store.current('phone')!.state).toBe('denied')
+    } finally { db.close(); rmSync(home, { recursive: true, force: true }) }
+})
+
+ test('control input is transcript history during CLI reconnect', async () => {
     const { SyncEngine } = await import('../sync/syncEngine')
     const messages = {
         addMessage: (_: string, content: unknown) => {

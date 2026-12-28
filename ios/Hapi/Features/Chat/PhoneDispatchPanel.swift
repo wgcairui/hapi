@@ -10,6 +10,8 @@ struct PhoneDispatchPanel: View {
     @Environment(\.scenePhase) private var scenePhase
     @State private var status: PhoneStatus?
     @State private var detail: DetailItem?
+    @State private var note = ""
+    @State private var model = "flash"
     @State private var sending = false
     @State private var error: String?
     @State private var generation = 0
@@ -57,7 +59,7 @@ struct PhoneDispatchPanel: View {
                 do { try await Task.sleep(for: .seconds(3)) } catch { return }
             }
         }
-        .sheet(item: $detail) { item in
+        .sheet(item: $detail, onDismiss: { note = ""; model = "flash" }) { item in
             NavigationStack {
                 ScrollView {
                     VStack(alignment: .leading, spacing: 16) {
@@ -67,9 +69,24 @@ struct PhoneDispatchPanel: View {
                             Text("任务状态已更新，请关闭后重新查看。")
                         } else if item.status.id != nil, item.status.code != nil {
                             if item.status.state == "waiting" {
-                                HStack {
-                                    decision("拒绝", item.status)
-                                    decision("批准", item.status)
+                                if item.status.detail.hasPrefix("决策请求") {
+                                    TextField("补充说明（可选）", text: $note, axis: .vertical)
+                                        .textFieldStyle(.roundedBorder)
+                                    Picker("后续实施模型", selection: $model) {
+                                        Text("GLM-5.3-Flash").tag("flash")
+                                        Text("GLM-5.4").tag("5.4")
+                                    }.pickerStyle(.segmented)
+                                    Text("继续后仍须逐次批准写入。").font(.footnote)
+                                    HStack {
+                                        decision("拒绝", item.status)
+                                        decision("继续", item.status)
+                                            .disabled(note.utf16.count > 500)
+                                    }
+                                } else {
+                                    HStack {
+                                        decision("拒绝", item.status)
+                                        decision("批准", item.status)
+                                    }
                                 }
                             } else if item.status.state == "review" {
                                 decision("验收", item.status)
@@ -91,6 +108,7 @@ struct PhoneDispatchPanel: View {
     private func decision(_ command: String, _ snapshot: PhoneStatus) -> some View {
         Button(command + "本次") {
             guard !sending, let code = snapshot.code, status == snapshot else { return }
+            let extra = command == "继续" ? " " + model + " " + note : ""
             sending = true
             generation += 1
             Task {
@@ -100,7 +118,7 @@ struct PhoneDispatchPanel: View {
                     status = latest
                     guard latest == snapshot else { return }
                     try await api.sendMessage(sessionId: sessionId,
-                        .init(text: command + " " + code, localId: UUID().uuidString))
+                        .init(text: command + " " + code + extra, localId: UUID().uuidString))
                     await refresh()
                     if status != snapshot { detail = nil }
                     else { error = "未确认操作生效，请核对最新状态。" }

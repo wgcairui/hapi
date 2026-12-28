@@ -43,6 +43,18 @@ test('状态与非法命令', () => {
     expect(() => parsePhone('状态 now')).toThrow()
 })
 
+test('继续命令解析决策请求参数', () => {
+    expect(parsePhone('继续 abcd1234 flash')).toEqual({ kind: 'continue', code: 'abcd1234', model: 'flash', note: '' })
+    expect(parsePhone('继续 abcd1234 5.4 使用5.4处理'))
+        .toEqual({ kind: 'continue', code: 'abcd1234', model: '5.4', note: '使用5.4处理' })
+    expect(() => parsePhone('继续 abcd1234 gpt')).toThrow()
+    expect(() => parsePhone('继续 abcd1234')).toThrow()
+    expect(() => parsePhone('继续 abcd123 flash')).toThrow()
+    expect(() => parsePhone('继续 ABCD1234 flash')).toThrow()
+    expect(() => parsePhone('继续 abcd1234 flash ' + 'x'.repeat(501))).toThrow('500')
+    expect(parsePhone('继续 abcd1234 flash ' + 'x'.repeat(500)).kind).toBe('continue')
+})
+
 test('autoApprove 仅严格匹配可信的角色绑定', () => {
     expect(autoApprove(true, 'plan', 'codex/openai/gpt-6-astra')).toBe(true)
     expect(autoApprove(true, 'review', 'codex/openai/gpt-6-luna')).toBe(true)

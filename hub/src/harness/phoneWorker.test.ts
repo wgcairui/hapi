@@ -11,8 +11,8 @@ import { writeFileSync, existsSync, readFileSync } from 'node:fs'
 const [,,,cmd,role,head,binding] = process.argv
 const now = Date.now()
 const window = { usedPercent:1,resetsAt:now+60000 }
-if (cmd === 'models') console.log(JSON.stringify(['glm-5.3-flash','gpt-6-astra','gpt-6-luna'].map((id,i)=>({
-    executor:i?'codex':'pi',provider:i?'openai':'zai-coding-cn',id,displayName:id
+if (cmd === 'models') console.log(JSON.stringify(['glm-5.3-flash','gpt-6-astra','gpt-6-luna','glm-5.4'].map((id,i)=>({
+    executor:id.startsWith('glm')?'pi':'codex',provider:id.startsWith('glm')?'zai-coding-cn':'openai',id,displayName:id
 }))))
 else if (cmd === 'quota') console.log(JSON.stringify({status:'ok',queriedAt:now,fiveHour:window,sevenDay:window,
     codex:{status:'ok',updatedAt:now,windows:[{...window,window:'weekly'}]}}))
@@ -23,8 +23,18 @@ else {
     writeFileSync(base+'.request',JSON.stringify({task,root,model,prompt,operation:role+'/'+binding,version:head}))
     while(!existsSync(base+'.answer')) await Bun.sleep(20)
     if(JSON.parse(readFileSync(base+'.answer','utf8')).decision !== 'approved') process.exit(1)
+    if (existsSync(root+'/scenario') && !existsSync(root+'/asked')) {
+        const scenario = readFileSync(root+'/scenario','utf8')
+        if ((scenario === 'permission' && role === 'plan') || (scenario === 'timeout' && role === 'implement') || (scenario === 'implementation' && role === 'review')) {
+            writeFileSync(root+'/asked','1')
+            console.log(JSON.stringify(scenario === 'timeout' ? {status:'timeout-clean',effective:model,head,cwd:root} :
+              {effective:model,head,reply:JSON.stringify({kind:scenario,reason:'need decision'})}))
+            process.exit(0)
+        }
+    }
+    if (existsSync(root+'/asked') && !prompt.includes('confirmed scope')) process.exit(2)
     const cwd = root+(prompt.includes('测试先行。')?'-red':'-green')
-    console.log(JSON.stringify({effective:model,reply:'APPROVE',head,cwd}))
+    console.log(JSON.stringify({effective:model,reply:JSON.stringify({kind:role==='review'?'approve':'plan',reason:'ok'}),head,cwd}))
 }`
 
 function setupPhoneRepo() {
@@ -71,7 +81,10 @@ function autoDecide(fx: ReturnType<typeof setupPhoneRepo>,
         }
         if (job.state === 'waiting') {
             const action = plan(waiting++, job.detail)
-            if (action === 'approve') receivePhone(fx.config,fx.store,'批准 '+job.code,crypto.randomUUID())
+            if (action === 'approve') {
+                if (job.detail.startsWith('决策请求')) receivePhone(fx.config,fx.store,'继续 '+job.code+' flash',crypto.randomUUID())
+                else receivePhone(fx.config,fx.store,'批准 '+job.code,crypto.randomUUID())
+            }
             else if (action === 'deny') receivePhone(fx.config,fx.store,'拒绝 '+job.code,crypto.randomUUID())
         }
     },25)
@@ -166,3 +179,30 @@ test('editing existing tests stops before consultation or implementation', async
         expect(gate.decisions).toHaveLength(1)
     } finally { fx.cleanup() }
 },20000)
+
+for (const scenario of ['permission','timeout','implementation']) {
+    test('phone resumes ' + scenario + ' with explicit model choice and new approval', async () => {
+        const fx = setupPhoneRepo()
+        try {
+            writeFileSync(join(fx.home,'scenario'),scenario)
+            receivePhone(fx.config,fx.store,'派单 test x fix','scenario')
+            const id = fx.store.current('s')!.id
+            const history: string[] = []
+            const timer = setInterval(() => {
+                const job = fx.store.current('s')!
+                if (!job.code) return
+                history.push(job.detail)
+                const text = job.detail.startsWith('决策请求') ? '继续 '+job.code+' 5.4 confirmed scope'
+                    : (job.state==='review'?'验收 ':'批准 ')+job.code
+                receivePhone(fx.config,fx.store,text,crypto.randomUUID())
+            },30)
+            try { await processPhone(fx.home,fx.channel) } finally { clearInterval(timer) }
+            expect(fx.store.current('s')).toMatchObject({id,state:'completed'})
+            const at = history.findIndex(d => d.startsWith('决策请求'))
+            expect(at).toBeGreaterThanOrEqual(0)
+            expect(history[at+1]).toContain('glm-5.4')
+            expect(history.at(-1)).toContain('glm-5.4 ×')
+            expect(history.at(-1)).toContain('已确认调用 ' + (scenario==='implementation'?6:4))
+        } finally { fx.cleanup() }
+    },30000)
+}

@@ -186,4 +186,46 @@ describe('PhoneStore', () => {
         expect(job.state).toBe('waiting')
         expect(job.code).toBe('K6')
     })
+
+    test('decideContinue: atomic session+code+TTL check, clears code and stores JSON detail', () => {
+        const s = newStore()
+        const id = s.create('sess-a', 'l1', 'p1', 1000)
+        s.move(id, 'queued', 'waiting', '决策请求 选择模型', 1100, 'abcd1234')
+        // wrong session / wrong code: nothing changes
+        expect(s.decideContinue('sess-b', 'abcd1234', 'flash', '', 1200)).toBe(false)
+        expect(s.decideContinue('sess-a', '0000abcd', 'flash', '', 1200)).toBe(false)
+        // expired code
+        expect(s.decideContinue('sess-a', 'abcd1234', 'flash', '', 1100 + 5 * 60 * 1000)).toBe(false)
+        // success
+        expect(s.decideContinue('sess-a', 'abcd1234', '5.4', '使用 5.4 继续处理', 1200)).toBe(true)
+        const job = s.current('sess-a')!
+        expect(job.state).toBe('approved')
+        expect(job.code).toBeNull()
+        expect(job.detail).toBe(JSON.stringify({ model: '5.4', note: '使用 5.4 继续处理' }))
+        // single use: replay rejected
+        expect(s.decideContinue('sess-a', 'abcd1234', 'flash', '', 1300)).toBe(false)
+    })
+
+    test('decideContinue: only waiting jobs marked 决策请求 qualify', () => {
+        const s = newStore()
+        const id = s.create('sess-a', 'l1', 'p1', 1000)
+        // ordinary write approval waiting detail cannot continue
+        s.move(id, 'queued', 'waiting', 'write approval', 1100, '11111111')
+        expect(s.decideContinue('sess-a', '11111111', 'flash', '', 1200)).toBe(false)
+        expect(s.current('sess-a')!.state).toBe('waiting')
+        // review state cannot continue
+        s.move(id, 'waiting', 'review', '决策请求 x', 1300, '22222222')
+        expect(s.decideContinue('sess-a', '22222222', 'flash', '', 1400)).toBe(false)
+    })
+
+    test('decide: plain approve is blocked on 决策请求 waiting jobs; deny still allowed', () => {
+        const s = newStore()
+        const id = s.create('sess-a', 'l1', 'p1', 1000)
+        s.move(id, 'queued', 'waiting', '决策请求 选择模型', 1100, '33333333')
+        expect(s.decide('sess-a', '33333333', 'approve', 1200)).toBe(false)
+        expect(s.current('sess-a')!.state).toBe('waiting')
+        expect(s.current('sess-a')!.code).toBe('33333333')
+        expect(s.decide('sess-a', '33333333', 'deny', 1200)).toBe(true)
+        expect(s.current('sess-a')!.state).toBe('denied')
+    })
 })
