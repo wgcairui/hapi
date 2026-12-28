@@ -156,6 +156,116 @@ describe('usage query executor', () => {
         expect(minimax).not.toHaveProperty('unlimitedWindows')
     })
 
+    describe('Zhipu Coding (zhipu-coding)', () => {
+        const zhipuTemplate = UsageQueryTemplateSchema.parse({
+            ...DEFAULT_USAGE_QUERY_TEMPLATE,
+            id: 'adapter-zhipu-coding',
+            adapter: 'zhipu-coding',
+            request: { ...DEFAULT_USAGE_QUERY_TEMPLATE.request, url: '{{baseOrigin}}/quota' },
+            fiveHour: {},
+            sevenDay: {}
+        })
+        const runZhipu = (body: unknown) =>
+            executeUsageQueryTemplate('pi', zhipuTemplate, credentials, {
+                fetchImpl: async () => response(body)
+            })
+        const limits = (...items: Record<string, unknown>[]) => ({ data: { limits: items } })
+        const window3 = { type: 'TOKENS_LIMIT', unit: 3, percentage: 20, nextResetTime: 1_780_050_000_000 }
+        const window6 = { type: 'CREDIT_LIMIT', unit: 6, percentage: 60, nextResetTime: 1_780_100_000_000 }
+
+        it('reports both normal windows with boundaries and reset times', async () => {
+            const normal = await runZhipu(limits(window6, window3))
+            expect(normal).toMatchObject({
+                status: 'success',
+                fiveHour: { usedPercent: 20, resetsAt: 1_780_050_000_000 },
+                sevenDay: { usedPercent: 60, resetsAt: 1_780_100_000_000 }
+            })
+
+            const boundaries = await runZhipu(limits(
+                { ...window3, percentage: 0 },
+                { ...window6, percentage: 100 }
+            ))
+            expect(boundaries.fiveHour).toEqual({ usedPercent: 0, resetsAt: 1_780_050_000_000 })
+            expect(boundaries.sevenDay).toEqual({ usedPercent: 100, resetsAt: 1_780_100_000_000 })
+        })
+
+        it('fails when a required window is missing (5h, 7d, or both)', async () => {
+            for (const body of [
+                limits(window6),
+                limits(window3),
+                limits(),
+                { data: {} },
+                {},
+                // Non-window entries only.
+                limits({ type: 'OTHER', unit: 3, percentage: 20, nextResetTime: 1_780_050_000_000 })
+            ]) {
+                await expect(runZhipu(body)).rejects.toThrow('missing a required Zhipu quota window')
+            }
+        })
+
+        it('fails on invalid percentages without repairing them', async () => {
+            for (const percentage of ['NaN', 'Infinity', -1, '-5', 150, '150%', 'abc', '', null, {}, []]) {
+                const body = limits(
+                    { ...window3, percentage },
+                    { ...window6, percentage }
+                )
+                await expect(runZhipu(body)).rejects.toThrow('missing a required Zhipu quota window')
+            }
+            // One invalid window must not degrade into a partial success.
+            await expect(runZhipu(limits({ ...window3, percentage: 120 }, window6)))
+                .rejects.toThrow('missing a required Zhipu quota window')
+        })
+
+        it('does not mask invalid or conflicting duplicate windows', async () => {
+            for (const duplicate of [{ ...window3, percentage: -1 }, { ...window6, percentage: 90 }]) {
+                await expect(runZhipu(limits(duplicate, window3, window6))).rejects.toThrow()
+                await expect(runZhipu(limits(window3, window6, duplicate))).rejects.toThrow()
+            }
+        })
+
+        it('never fills a missing required window from an unmatched unit', async () => {
+            await expect(runZhipu(limits(
+                { ...window3, unit: 4 },
+                { ...window6, unit: 9 }
+            ))).rejects.toThrow('missing a required Zhipu quota window')
+
+            await expect(runZhipu(limits(
+                { ...window3, unit: 'unknown' },
+                window6
+            ))).rejects.toThrow('missing a required Zhipu quota window')
+        })
+
+        it('rejects array or hex-encoded unit and percentage values', async () => {
+            // Number([3]) === 3 and Number('0x3') === 3 must not match unit 3.
+            await expect(runZhipu(limits(
+                { ...window3, unit: [3] },
+                { ...window6, unit: [6] }
+            ))).rejects.toThrow('missing a required Zhipu quota window')
+
+            await expect(runZhipu(limits(
+                { ...window3, unit: '0x3' },
+                { ...window6, unit: '0x6' }
+            ))).rejects.toThrow('missing a required Zhipu quota window')
+
+            // Number('0x14') === 20 must not be accepted as percentage 20.
+            await expect(runZhipu(limits(
+                { ...window3, percentage: '0x14' },
+                { ...window6, percentage: '0x3c' }
+            ))).rejects.toThrow('missing a required Zhipu quota window')
+        })
+
+        it('accepts normal decimal strings for unit and percentage', async () => {
+            await expect(runZhipu(limits(
+                { ...window3, unit: '3', percentage: '20' },
+                { ...window6, unit: '6', percentage: '60' }
+            ))).resolves.toMatchObject({
+                status: 'success',
+                fiveHour: { usedPercent: 20 },
+                sevenDay: { usedPercent: 60 }
+            })
+        })
+    })
+
     describe('MiniMax CN M Plan (minimax-m-plan)', () => {
         const mPlan = DEFAULT_USAGE_QUERY_TEMPLATES.find((item) => item.id === 'minimax-m-plan')!
         const general = (overrides: Record<string, unknown> = {}) => ({

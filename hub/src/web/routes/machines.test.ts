@@ -1497,5 +1497,17 @@ describe('machines routes', () => {
         expect((await app.request('/api/machines/machine-2/agent-quotas')).status).toBe(200)
         expect((await app.request('/api/machines/machine-2/agent-quotas?refresh=1')).status).toBe(200)
         expect(calls).toEqual([{ refresh: false }, { refresh: true }])
+        const original = process.env.HAPI_QUOTA_AUTO_REFRESH
+        try {
+            process.env.HAPI_QUOTA_AUTO_REFRESH = '0'
+            const passive = await app.request('/api/machines/machine-2/agent-quotas')
+            expect(await passive.json()).toEqual({ accounts: [], fetchedAt: 0 })
+            expect(calls).toHaveLength(2)
+            expect((await app.request('/api/machines/machine-2/agent-quotas?refresh=1')).status).toBe(200)
+            expect(calls[2]).toEqual({ refresh: true })
+        } finally {
+            if (original === undefined) delete process.env.HAPI_QUOTA_AUTO_REFRESH
+            else process.env.HAPI_QUOTA_AUTO_REFRESH = original
+        }
     })
 })
