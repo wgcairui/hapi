@@ -5,7 +5,7 @@ import { z } from 'zod'
 import type { WindowSample } from './budget'
 
 // Only the local, operator-selected personal Hub. Never forward a token on redirect.
-export async function intake(home: string, session: string, marker: string) {
+export async function intake(home: string, session: string, marker: string, since = 0) {
     const base = 'http://127.0.0.1:13006/api/'
     const accessToken = z.string().min(1).parse(JSON.parse(readFileSync(join(home, 'settings.json'), 'utf8')).cliApiToken)
     async function request(path: string, options: RequestInit) {
@@ -19,13 +19,13 @@ export async function intake(home: string, session: string, marker: string) {
     const page = await request('sessions/' + encodeURIComponent(session) + '/messages', {
         headers: { Authorization: 'Bearer ' + token }
     })
-    return selectMessage(z.object({ messages: z.array(z.unknown()) }).parse(page).messages, marker)
+    return selectMessage(z.object({ messages: z.array(z.unknown()) }).parse(page).messages, marker, since)
 }
 
-export function selectMessage(messages: unknown[], marker: string) {
+export function selectMessage(messages: unknown[], marker: string, since = 0) {
     if (!/^[A-Z][A-Z0-9-]{2,48}$/.test(marker)) throw new Error('Invalid marker')
     const schema = z.object({
-        id: z.string().min(1),
+        id: z.string().min(1), createdAt: z.number().optional(),
         content: z.object({
             role: z.literal('user'),
             meta: z.object({ sentFrom: z.literal('webapp') }),
@@ -34,7 +34,7 @@ export function selectMessage(messages: unknown[], marker: string) {
     })
     const found = messages.flatMap(m => {
         const parsed = schema.safeParse(m)
-        if (!parsed.success) return []
+        if (!parsed.success || (parsed.data.createdAt ?? 0) < since) return []
         const text = parsed.data.content.content.text.trim()
         return text.startsWith(marker + ' ') ? [{ id: parsed.data.id, text }] : []
     })
@@ -63,8 +63,8 @@ export function samples(raw: unknown): WindowSample[] {
 
 // The installed CLI owns the controlling terminal and validates every actual model.
 // No prompt or credential goes into argv. Do not retry a command with an uncertain outcome.
-export function invoke(home: string, args: string[], input?: string): unknown {
+export function invoke(home: string, args: string[], input?: string, cwd = process.cwd()): unknown {
     return JSON.parse(execFileSync(join(home, 'hapi'), ['harness', ...args], {
-        input: input ?? '', encoding: 'utf8', stdio: ['pipe', 'pipe', 'inherit'], maxBuffer: 8 * 1024 * 1024
+        cwd, input: input ?? '', encoding: 'utf8', stdio: ['pipe', 'pipe', 'inherit'], maxBuffer: 8 * 1024 * 1024
     }))
 }

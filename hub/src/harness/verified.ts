@@ -1,0 +1,70 @@
+import { readFileSync, realpathSync } from 'node:fs'
+import { join } from 'node:path'
+import { Escalation } from './escalation'
+import { checkedFile, sourcePath, verify } from './verify'
+import type { Ledger } from './ledger'
+
+type Result = { effective: string, reply: string, cwd?: string }
+type Run = (role: string, prompt: string, trigger: string, key: string) => Promise<Result>
+
+export async function verifiedTask(ledger: Ledger, task: string, session: string, head: string,
+    source: string, question: string, run: Run) {
+    sourcePath.parse(source)
+    const suite = source.replace(/\.ts$/, '.test.ts')
+    const policy = new Escalation(ledger.db)
+    ledger.addStep(task, {key:'verified'})
+    const red = await run('implement', [
+        '测试先行。只改 ' + suite + '，在文件末尾追加一个独立的 bun:test 回归测试，不能删改原测试。',
+        '读 ' + source + ' 确认现状，但本轮不要修改实现。验证由调度器执行。', question
+    ].join('\n'), 'regression-first', 'regression')
+    if (!red.cwd) throw new Error('Missing test checkout')
+    const tests = checkedFile(red.cwd, head, suite)
+    const original = join(red.cwd, source)
+    if (realpathSync(original) !== original) throw new Error('Unexpected source path')
+    const before = readFileSync(original, 'utf8')
+
+    // Each verification is a new process in a fresh directory. Replays use the stored
+    // observation instead of incrementing the strike count or consulting twice.
+    function check(number: number, code: string, diff: string) {
+        const key = 'check-' + number
+        const step = ledger.addStep(task, { key, deps: [number === 1 ? 'regression' : number === 2 ? 'check-1' : 'implement'] })
+        if (step.status === 'accepted') return JSON.parse(step.result!) as ReturnType<typeof observe>
+        const {attempt, deduplicated} = ledger.beginAttempt(task, key, session, step.id)
+        if (deduplicated) throw new Error('Unconfirmed verification')
+        const result = verify(source, code, tests.text)
+        function observe() {
+            const decision = policy.observe({task, attempt:attempt.id, check:suite,
+                kind:result.passed ? 'pass' : 'fail', evidence:result.evidence, diff, question})
+            const record = { ...result, ...decision, attempt: attempt.id }
+            ledger.recordResult(attempt, key, JSON.stringify(record))
+            return record
+        }
+        return ledger.db.transaction(observe).immediate()
+    }
+    const first = check(1, before, tests.diff)
+    if (first.action !== 'retry') throw new Error('No reproducible regression')
+    const second = check(2, before, tests.diff)
+    if (second.action !== 'consult' || !second.handoff || first.failure !== second.failure) {
+        throw new Error('Inconsistent failure; operator required')
+    }
+    const plan = await run('plan', '相同回归测试在两个隔离目录均失败。请给出最小修复方案及边界，不执行工具。\n' +
+        second.handoff + '\n两次验证的末尾：\n' + first.evidence.slice(-1100) + '\n' + second.evidence.slice(-1100), 'two-failed-checks', 'plan')
+    const fixed = await run('implement', [
+        '只修改 ' + source + '。不要编辑测试，调度器会复用首轮测试。禁止提交。',
+        question, '失败证据及测试差异：', second.handoff, second.evidence.slice(-1100), '专家建议：', plan.reply
+    ].join('\n'), 'expert-handoff', 'implement')
+    if (!fixed.cwd || fixed.effective !== red.effective) throw new Error('Implementation binding changed')
+    const code = checkedFile(fixed.cwd, head, source)
+    const third = check(3, code.text, code.diff)
+    if (!third.passed || third.action !== 'review') throw new Error('Attempt limit; operator decision required')
+    const review = await run('review', [
+        '独立审查以下变更与验证证据。只有符合要求且无阻塞问题才在首行单独写 APPROVE，否则首行写 BLOCK 并说明原因。',
+        question, tests.diff, code.diff, third.evidence
+    ].join('\n'), 'verified-diff', 'review')
+    if (review.effective === fixed.effective || review.reply.trim().split(/\r?\n/)[0]?.trim() !== 'APPROVE') {
+        throw new Error('Independent review requires operator')
+    }
+    if (!ledger.acceptStep(task, 'verified', JSON.stringify({check:third.attempt, reviewer:review.effective}))) {
+        throw new Error('Cancelled')
+    }
+}

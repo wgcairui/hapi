@@ -222,3 +222,20 @@ test('a short window reset never restores the weekly allowance', () => {
     expect(b.remaining('free',2100)).toBe(1)
     expect(b.acquire('free',false,2100)).toBeNull()
 })
+
+test('PHONE-12: equal timestamps keep the higher usedPercent for the same pool/window', () => {
+    const b = new Budget(600000)
+    b.update([sample({ usedPercent: 90, sampledAt: 5000 })])
+    expect(b.remaining('free', 5000)).toBe(10)
+    // Same sampledAt, lower usage arrives later: must NOT reopen dispatch.
+    b.update([sample({ usedPercent: 10, sampledAt: 5000 })])
+    expect(b.remaining('free', 5000)).toBe(10)
+    expect(b.acquire('free', false, 5000)).toBeNull()
+    // Equal timestamp with higher usage still updates.
+    b.update([sample({ usedPercent: 95, sampledAt: 5000 })])
+    expect(b.remaining('free', 5000)).toBe(5)
+    // A genuinely newer sample can restore/refresh quota.
+    b.update([sample({ usedPercent: 40, sampledAt: 6000 })])
+    expect(b.remaining('free', 6000)).toBe(60)
+    expect(b.acquire('free', false, 6000)).not.toBeNull()
+})

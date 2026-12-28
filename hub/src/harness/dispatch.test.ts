@@ -101,6 +101,17 @@ test('restart resumes after quota wait, deduplicates results and stops on mismat
         await expect(start()).rejects.toThrow('mismatch')
         await expect(start()).rejects.toThrow('reconciliation')
         expect(seen).toHaveLength(5)
+        for (const kind of ['BUSINESS','PERMISSION']) {
+            let count = 0
+            const blocked = () => dispatch(dir,'s',{...message,id:kind},repo,(home,args) => {
+                if (args[0] !== 'run') return call(home,args)
+                count++
+                return {head:args[2],reply:kind+'\nwaiting',effective:args[3]!.split('/').pop()}
+            }, {source:'example.ts',head:git('rev-parse','HEAD').trim()})
+            await expect(blocked()).rejects.toThrow('Operator decision')
+            await expect(blocked()).rejects.toThrow('Pending operator')
+            expect(count).toBe(1)
+        }
         rmSync(repo,{recursive:true})
         await expect(start()).rejects.toThrow()
         expect(existsSync(repo)).toBe(false)

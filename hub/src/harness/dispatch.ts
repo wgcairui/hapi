@@ -1,5 +1,5 @@
 import { execFileSync } from 'node:child_process'
-import { realpathSync } from 'node:fs'
+import { existsSync, readFileSync, realpathSync, renameSync, writeFileSync } from 'node:fs'
 import { homedir } from 'node:os'
 import { join } from 'node:path'
 import { z } from 'zod'
@@ -7,6 +7,8 @@ import { resolveCodexModelFamily } from '@hapi/protocol'
 import { Budget, refreshBudget } from './budget'
 import { Ledger } from './ledger'
 import { Router, type Candidate } from './router'
+import { Escalation } from './escalation'
+import { verifiedTask } from './verified'
 import { intake, invoke, samples } from './runner'
 
 const rawModels = z.array(z.object({ executor: z.string(), provider: z.string(), id: z.string(), displayName: z.string() }))
@@ -55,6 +57,20 @@ async function main(session: string, marker: string) {
             const changed = session === 'confirm-not-run' ? ledger.confirmNotRun(marker) :
                 session === 'cancel' ? ledger.cancelTask(marker) : ledger.complete(marker)
             if (!changed) throw new Error('Task not eligible')
+            const file = join(home, 'dispatch-status.json')
+            if (session !== 'confirm-not-run' && existsSync(file)) {
+                try {
+                    const status = JSON.parse(readFileSync(file, 'utf8'))
+                    if (status.task === marker) {
+                        status.state = session === 'accept' ? 'completed' : 'cancelled'
+                        status.time = Date.now()
+                        writeFileSync(file + '.decision', JSON.stringify(status), { mode: 0o600 })
+                        renameSync(file + '.decision', file)
+                    }
+                } catch {
+                    console.warn('Ledger updated but resident status unavailable')
+                }
+            }
             console.log(session, marker)
         } finally {
             ledger.close()
@@ -66,24 +82,28 @@ async function main(session: string, marker: string) {
 }
 
 export async function dispatch(home: string, session: string, message: { id: string, text: string },
-    directory: string, invoke: (home: string, args: string[], input?: string) => unknown) {
+    directory: string, invoke: (home: string, args: string[], input?: string) => unknown, verified?: { source: string, head: string },
+    onTask?: (id: string, state: string) => void) {
     const budget = new Budget()
     const router = new Router()
     const root = realpathSync(directory)
     const head = git(root, 'rev-parse', 'HEAD')
+    if (verified && head !== verified.head) throw new Error('Workspace changed')
     const ledger = new Ledger(join(home, 'dispatch.sqlite'))
     try {
         const task = ledger.createTask({ dedupKey: JSON.stringify([session, message.id]) })
         console.log(JSON.stringify({ task: task.id, status: task.status }))
+        onTask?.(task.id, task.status)
         if (task.status !== 'running') return
-        const scope = JSON.stringify({ root, head, text: message.text })
+        const scope = JSON.stringify({ root, head, text: message.text, verified })
+        if (verified && ledger.getStep(task.id, 'operator-decision')) throw new Error('Pending operator decision')
         const models = candidates(invoke(home, ['models']))
         let previous: string[] = []
-        async function run(role: string, prompt: string, trigger = 'role') {
+        async function run(role: string, prompt: string, trigger = 'role', key = role) {
             if (realpathSync(root) !== root || git(root, 'rev-parse', 'HEAD') !== head) throw new Error('Workspace changed')
-            const step = ledger.addStep(task.id, { key: role, deps: previous, payload: scope })
+            const step = ledger.addStep(task.id, { key, deps: previous, payload: scope })
             if (step.payload !== scope) throw new Error('Task version or directory changed')
-            previous = [role]
+            previous = [key]
             if (step.status === 'accepted') return receipt.parse(JSON.parse(step.result!))
             let fresh = new Set<string>()
             await refreshBudget(budget, async () => {
@@ -105,12 +125,13 @@ export async function dispatch(home: string, session: string, message: { id: str
             if (!target) throw new Error('Waiting for an eligible subscription')
             const available = budget.remaining(target.pool, now)
             if (available === null) throw new Error('Waiting for fresh quota')
-            const attempt = ledger.reserve(task.id, role, session, target.pool, JSON.stringify(decision), available, expert)
+            const attempt = ledger.reserve(task.id, key, session, target.pool, JSON.stringify(decision), available, expert)
             const binding = (target.pool === 'pi' ? 'pi/zai-coding-cn/' : 'codex/openai/') + target.id
             const action = role === 'inspect' ? 'review' : role
             let result: z.infer<typeof receipt>
             try {
-                result = receipt.parse(invoke(home, ['run', action, head, binding], prompt))
+                const instruction = verified ? '如需业务决定或额外权限，请首行仅写 BUSINESS 或 PERMISSION 并说明阻塞，不得自行解决。\n' : ''
+                result = receipt.parse(invoke(home, ['run', action, head, binding], instruction + prompt))
             } catch {
                 ledger.noteStop(attempt.id, 'executor-error-or-unconfirmed')
                 throw new Error('Unconfirmed execution. Inspect receipts before retrying')
@@ -124,11 +145,26 @@ export async function dispatch(home: string, session: string, message: { id: str
                 ledger.noteStop(attempt.id, 'acknowledgement-only')
                 throw new Error('Acknowledgement is not a result')
             }
-            ledger.recordResult(attempt, role, JSON.stringify({ ...result, decision }))
+            const blocker = result.reply.trim().split(/\r?\n/)[0]?.trim()
+            if (verified && (blocker === 'BUSINESS' || blocker === 'PERMISSION')) {
+                const kind = blocker === 'BUSINESS' ? 'business' : 'permission'
+                ledger.db.transaction(() => {
+                    new Escalation(ledger.db).observe({ task:task.id, attempt:attempt.id, check:key,
+                        kind, diff:'', evidence:result.reply, question:developmentText(message.text) })
+                    ledger.addStep(task.id, {key:'operator-decision', payload:JSON.stringify({kind, attempt:attempt.id})})
+                    ledger.noteStop(attempt.id, kind)
+                    ledger.failAttempt(attempt.id)
+                }).immediate()
+                throw new Error('Operator decision: ' + kind)
+            }
+            ledger.recordResult(attempt, key, JSON.stringify({ ...result, decision }))
             console.log(JSON.stringify({ role, effective: result.effective, cwd: result.cwd, reply: result.reply }))
             return result
         }
         const taskText = developmentText(message.text)
+        if (verified) {
+            return await verifiedTask(ledger, task.id, session, head, verified.source, taskText, run)
+        }
         const inspection = await run('inspect', '只读分析以下开发任务，遇到风险或不确定时首词写 ESCALATE。最多 200 字。\n' + taskText)
         let guidance = inspection.reply
         if (needsPlan(taskText, guidance)) {
@@ -152,7 +188,7 @@ export async function dispatch(home: string, session: string, message: { id: str
     }
 }
 
-if (import.meta.main) main(process.argv[2]!, process.argv[3]!).catch(error => {
+if (import.meta.main && process.argv[1]?.endsWith('/dispatch.ts')) main(process.argv[2]!, process.argv[3]!).catch(error => {
     console.error(error instanceof Error ? error.message.split('\n')[0] : 'Dispatch stopped')
     process.exitCode = 1
 })
