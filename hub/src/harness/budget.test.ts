@@ -241,10 +241,42 @@ test('PHONE-12: equal timestamps keep the higher usedPercent for the same pool/w
 })
 
 test('SIM-TTL2: non-finite ttlMs must disable samples entirely', () => {
-    const b = new Budget(Number.NaN, 0, 5)
-    // Valid sample, normal now: a non-finite TTL must not let anything pass.
+    const ttls = [Number.NaN, Number.POSITIVE_INFINITY, Number.NEGATIVE_INFINITY]
+    for (const ttl of ttls) {
+        const b = new Budget(ttl, 0, 5)
+        // Valid sample, normal now: a non-finite TTL must not let anything pass.
+        b.update([sample({ usedPercent: 0, sampledAt: 1000, resetsAt: 999999 })])
+        expect(b.remaining('free', 1500)).toBeNull()
+        expect(b.acquire('free', false, 1500)).toBeNull()
+        expect(b.acquire('free', true, 1500)).toBeNull()
+    }
+})
+
+test('SIM-TTL2: ttl exact boundary (age === ttlMs is valid, age > ttlMs expires)', () => {
+    const ttlMs = 100
+    const b = new Budget(ttlMs, 0, 5)
     b.update([sample({ usedPercent: 0, sampledAt: 1000, resetsAt: 999999 })])
-    expect(b.remaining('free', 1500)).toBeNull()
-    expect(b.acquire('free', false, 1500)).toBeNull()
-    expect(b.acquire('free', true, 1500)).toBeNull()
+    // Fresh sample.
+    expect(b.remaining('free', 1000)).toBe(100)
+    // Exactly at the TTL boundary: age === ttlMs is still valid.
+    expect(b.remaining('free', 1000 + ttlMs)).toBe(100)
+    expect(b.acquire('free', false, 1000 + ttlMs)).not.toBeNull()
+    // One tick past the boundary: age > ttlMs expires.
+    expect(b.remaining('free', 1000 + ttlMs + 1)).toBeNull()
+    expect(b.acquire('free', false, 1000 + ttlMs + 1)).toBeNull()
+})
+
+test('SIM-TTL2: non-finite sample age must invalidate, including Infinity', () => {
+    const b = new Budget(600000, 0, 5)
+    b.update([sample({ usedPercent: 0, sampledAt: 1000, resetsAt: 999999 })])
+    expect(b.remaining('free', 1500)).toBe(100)
+    // Positive-Infinity age is never usable.
+    expect(b.remaining('free', Number.POSITIVE_INFINITY)).toBeNull()
+    expect(b.acquire('free', false, Number.POSITIVE_INFINITY)).toBeNull()
+    // Negative-Infinity age (now before sampledAt) is never usable.
+    expect(b.remaining('free', Number.NEGATIVE_INFINITY)).toBeNull()
+    expect(b.acquire('free', false, Number.NEGATIVE_INFINITY)).toBeNull()
+    // NaN now is rejected too.
+    expect(b.remaining('free', Number.NaN)).toBeNull()
+    expect(b.acquire('free', false, Number.NaN)).toBeNull()
 })
