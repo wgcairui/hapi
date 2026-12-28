@@ -93,6 +93,7 @@ import {
 import { resolveConfirmedDshIdentity, SessionCache } from './sessionCache'
 import { ArchiveCleanupError } from './archiveCleanupError'
 import { AutomaticTitleSuggestionService } from './automaticTitleSuggestion'
+import { InterruptedTurnContinuer } from './interruptedTurns'
 import { extractMessageEventType } from '../notifications/eventParsing'
 import { SessionEnumerationCache } from './sessionEnumerationCache'
 import { buildOperatorUnblockEvent, deliveredOperatorReplyAt, extractSessionNotifySignal, messageReceivedAt, notifySignalIdentity, operatorReplyDeliveredAt, ingestNotifySummaryFromMessage, isDeliveredOperatorReply, isOperatorReplyMessage } from './workGraphNotifyIngest'
@@ -454,6 +455,7 @@ export class SyncEngine {
     private onSessionMergedAway(oldSessionId: string, newSessionId: string): void {
         this.releaseSessionEnumerations(oldSessionId)
         this.receiptService?.followMergedSession(oldSessionId, newSessionId)
+        this.interruptedTurns?.followMergedSession(oldSessionId, newSessionId)
     }
 
     /** Drop cached enumeration RPCs for a session leaving the active set
@@ -588,7 +590,7 @@ export class SyncEngine {
                     }
                     : null
             },
-            wake: (sessionId) => this.wakeForReceipt(sessionId),
+            wake: async (sessionId) => await this.wakeSession(sessionId) !== null,
             sendMessage: (sessionId, payload) => this.sendMessage(sessionId, { ...payload, sentFrom: 'hapi-system' }),
             log: (message, detail) => console.warn(message, detail)
         })
@@ -596,26 +598,38 @@ export class SyncEngine {
     }
 
     /**
-     * Start a session a reply is waiting for, if it is not running: the same
-     * door a job's wake goes through. True once it is active, or when it was
-     * already; false when it could not be started now, or did not come up in
-     * time — the reply then waits for the machine to report in.
+     * Start a session the hub has something to post into, if it is not
+     * running: the same door a job's wake goes through. Its id once it is
+     * active (a resume can merge it into another session), or null when it
+     * could not be started now, or did not come up in time.
      */
-    private async wakeForReceipt(sessionId: string): Promise<boolean> {
+    private async wakeSession(sessionId: string): Promise<string | null> {
         const session = this.sessionCache.getSession(sessionId)
         const namespace = session?.namespace
-        if (!session || !namespace) return false
-        if (session.active) return true
+        if (!session || !namespace) return null
+        if (session.active) return sessionId
         const resume = await this.resumeSession(sessionId, namespace)
-        if (resume.type !== 'success') return false
-        return waitUntilSessionActive({
+        if (resume.type !== 'success') return null
+        const becameActive = await waitUntilSessionActive({
             getActive: () => this.sessionCache.getSession(resume.sessionId)?.active === true,
             sleep: (ms) => new Promise((resolve) => setTimeout(resolve, ms)),
             now: Date.now,
             timeoutMs: 30_000,
             pollMs: 250
         })
+        return becameActive ? resume.sessionId : null
     }
+
+    // ---- Turns a machine restart cut off -------------------------------------
+    private readonly interruptedTurns = process.env.HAPI_CONTINUE_AFTER_MACHINE_RESTART === '1'
+        ? new InterruptedTurnContinuer({
+            getSession: (sessionId) => this.sessionCache.getSession(sessionId),
+            isMachineOnline: (machineId) => this.machineCache.getMachine(machineId)?.active === true,
+            getNewestPromptIds: (sessionId, limit) => this.store.messages.getNewestPromptLocalIds(sessionId, limit),
+            wake: (sessionId) => this.wakeSession(sessionId),
+            sendMessage: (sessionId, payload) => this.sendMessage(sessionId, { ...payload, sentFrom: 'hapi-system' })
+        })
+        : null
 
     /** Whether a message with this localId is in the session's transcript, queued or already taken. */
     sessionHasMessage(sessionId: string, localId: string): boolean {
@@ -2276,6 +2290,7 @@ export class SyncEngine {
         pid: number
         processStartMarker?: string
         time: number
+        whileRunnerDown?: boolean
     }): boolean {
         const session = this.sessionCache.getSessionByNamespace(payload.sid, payload.namespace)
         if (!session) return false
@@ -2294,6 +2309,17 @@ export class SyncEngine {
         } else {
             const ownerRegisteredAt = session.metadata?.lifecycleStateSince
             if (ownerRegisteredAt === undefined || payload.time < ownerRegisteredAt) return false
+        }
+        if (payload.whileRunnerDown) {
+            // The machine went away, the session did not end: let it expire as
+            // its silence would have, only without waiting for the timeout.
+            // Prompts queued meanwhile stay queued and are replayed.
+            this.expireSessions(session.id)
+            const interruptedAt = this.sessionCache.getInterruptedAt(session.id)
+            if (interruptedAt !== null) {
+                this.interruptedTurns?.add(session.id, payload.machineId, interruptedAt)
+            }
+            return true
         }
         // The CLI may have lost session-end while disconnected from the Hub.
         if (session.metadata.flavor === 'opencode' && session.metadata.opencodeSessionId && session.agentState?.controlledByUser !== true) {
@@ -3073,8 +3099,8 @@ export class SyncEngine {
         }
     }
 
-    private expireInactive(): void {
-        const expired = this.sessionCache.expireInactive()
+    private expireSessions(goneSessionId?: string): void {
+        const expired = this.sessionCache.expireInactive(Date.now(), goneSessionId)
         // A session that just went away may be one somebody waits on; the
         // expiry does not pass through handleRealtimeEvent, so say it here.
         for (const id of expired) {
@@ -3090,6 +3116,10 @@ export class SyncEngine {
             this.markSteerDispatchesUncertain(session)
             this.triggerDedupIfNeeded(session.id)
         }
+    }
+
+    private expireInactive(): void {
+        this.expireSessions()
         this.machineCache.expireInactive?.()
         // tiann/hapi#1820: `activeAt` expiry above only catches sessions whose
         // socket went quiet. Keepalive-only zombies keep `activeAt` fresh
@@ -3102,6 +3132,7 @@ export class SyncEngine {
         this.messageService.releaseMatureScheduledMessages(Date.now(), held)
         void this.reconcileOpenCodeClears()
         this.reconcileDerivedToolWork()
+        this.interruptedTurns?.tick()
     }
 
     /**

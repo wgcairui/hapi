@@ -1,7 +1,8 @@
-import { describe, expect, it } from 'bun:test'
+import { afterEach, describe, expect, it } from 'bun:test'
 import { Store } from '../store'
 import { RpcRegistry } from '../socket/rpcRegistry'
 import type { SyncEvent } from '@hapi/protocol/types'
+import { CONTINUE_PROMPT } from './interruptedTurns'
 import { SyncEngine } from './syncEngine'
 
 const NAMESPACE = 'default'
@@ -17,12 +18,11 @@ function collectEvents(): { events: SyncEvent[]; sink: { broadcast(event: SyncEv
     }
 }
 
-function createEngine(rooms?: Map<string, Set<string>>): {
+function createEngine(rooms?: Map<string, Set<string>>, store = new Store(':memory:')): {
     store: Store
     engine: SyncEngine
     events: SyncEvent[]
 } {
-    const store = new Store(':memory:')
     const { events, sink } = collectEvents()
     const io = rooms
         ? {
@@ -117,6 +117,24 @@ describe('handleSessionChildExited owner guard', () => {
         }
     })
 
+    it('keeps OpenCode input queued that arrived while the machine was down', () => {
+        const { engine, store } = createEngine(new Map())
+        try {
+            registerMachine(engine)
+            const { id } = createOwnedSession(engine, 'offline-exit', { flavor: 'opencode', opencodeSessionId: 'native' })
+            markActive(engine, id)
+            store.messages.addMessage(id, { role: 'user', content: { type: 'text', text: 'hello' } }, 'pending')
+            engine.handleSessionChildExited({
+                machineId: MACHINE, namespace: NAMESPACE, sid: id, pid: PID,
+                processStartMarker: START_MARKER, time: Date.now(), whileRunnerDown: true
+            })
+            expect(store.messages.lookupQueuedMessage(id, 'pending').status).toBe('queued')
+            expect(store.messages.getImmediateQueuedLocalMessages(id)).toHaveLength(1)
+        } finally {
+            engine.stop()
+        }
+    })
+
     it('holds remote OpenCode input after expiry', () => {
         const { engine, store } = createEngine(new Map())
         try {
@@ -186,6 +204,32 @@ describe('handleSessionChildExited owner guard', () => {
             // "inactive, not archived": the row stays resumable.
             expect(after?.metadata?.lifecycleState).toBe('running')
             expect(after?.metadata?.archivedBy).toBeUndefined()
+        } finally {
+            engine.stop()
+        }
+    })
+
+    it('expires the session at once, without ending it, when its process was found gone at runner start', () => {
+        const { engine, store, events } = createEngine()
+        try {
+            registerMachine(engine)
+            const session = createOwnedSession(engine, 'child-exit-while-runner-down')
+            markActive(engine, session.id)
+            const lastHeardAt = engine.getSession(session.id)!.activeAt
+
+            engine.handleSessionChildExited({
+                machineId: MACHINE,
+                namespace: NAMESPACE,
+                sid: session.id,
+                pid: PID,
+                processStartMarker: START_MARKER,
+                time: lastHeardAt + 240_000,
+                whileRunnerDown: true
+            })
+
+            expect(engine.getSession(session.id)).toMatchObject({ active: false, thinking: false, activeAt: lastHeardAt })
+            expect(store.turns.list(NAMESPACE, 0, lastHeardAt + 1)).toMatchObject([{ endReason: 'expired', endedAt: lastHeardAt }])
+            expect(events.some((event) => event.type === 'session-ended')).toBe(false)
         } finally {
             engine.stop()
         }
@@ -374,5 +418,96 @@ describe('handleSessionChildExited owner guard', () => {
         } finally {
             engine.stop()
         }
+    })
+})
+
+describe('HAPI_CONTINUE_AFTER_MACHINE_RESTART', () => {
+    async function restartMachine(options: { thinking: boolean; promptWhileDown?: boolean; hubToo?: boolean; duplicate?: boolean }) {
+        let { engine, store } = createEngine(new Map())
+        const resumed: string[] = []
+        try {
+            registerMachine(engine)
+            const { id } = createOwnedSession(engine, 'cut-off')
+            markActive(engine, id, options.thinking)
+            const pids = new Map([[id, PID]])
+            if (options.duplicate) {
+                const duplicate = createOwnedSession(engine, 'duplicate', { hostPid: PID + 1 })
+                markActive(engine, duplicate.id, false)
+                pids.set(duplicate.id, PID + 1)
+            }
+            if (options.promptWhileDown) await engine.sendMessage(id, { text: 'hello', localId: 'while-down' })
+            if (options.hubToo) {
+                engine.stop()
+                const aWeekAgo = Date.now() - 7 * 24 * 60 * 60_000
+                store['db'].prepare('UPDATE sessions SET created_at = ?, active_at = ?').run(aWeekAgo, aWeekAgo)
+                engine = createEngine(new Map(), store).engine
+                registerMachine(engine)
+            }
+            engine.resumeSession = async (sessionId) => {
+                resumed.push(sessionId)
+                markActive(engine, sessionId, false)
+                return { type: 'success', sessionId }
+            }
+            for (const [sid, pid] of pids) {
+                engine.handleSessionChildExited({
+                    machineId: MACHINE, namespace: NAMESPACE, sid, pid,
+                    processStartMarker: START_MARKER, time: Date.now(), whileRunnerDown: true
+                })
+            }
+            await new Promise((resolve) => setTimeout(resolve, 20))
+            engine['expireInactive']()
+            await new Promise((resolve) => setTimeout(resolve, 20))
+            return {
+                resumed: resumed.length,
+                prompts: engine.getSessions().flatMap((session) => store.messages.getMessages(session.id, 10)).map((message) => message.content)
+            }
+        } finally {
+            engine.stop()
+        }
+    }
+
+    afterEach(() => {
+        delete process.env.HAPI_CONTINUE_AFTER_MACHINE_RESTART
+    })
+
+    it('reopens a session that was cut off mid-turn and tells the agent to continue', async () => {
+        process.env.HAPI_CONTINUE_AFTER_MACHINE_RESTART = '1'
+        expect(await restartMachine({ thinking: true })).toMatchObject({
+            resumed: 1,
+            prompts: [{ role: 'user', content: { text: CONTINUE_PROMPT }, meta: { sentFrom: 'hapi-system' } }]
+        })
+    })
+
+    it('does so after the hub restarted too, however long ago the session was stored as active', async () => {
+        process.env.HAPI_CONTINUE_AFTER_MACHINE_RESTART = '1'
+        expect(await restartMachine({ thinking: true, hubToo: true })).toMatchObject({
+            resumed: 1,
+            prompts: [{ content: { text: CONTINUE_PROMPT } }]
+        })
+    })
+
+    it('does so in the duplicate that the session is merged into when it expires', async () => {
+        process.env.HAPI_CONTINUE_AFTER_MACHINE_RESTART = '1'
+        expect(await restartMachine({ thinking: true, duplicate: true })).toMatchObject({
+            resumed: 1,
+            prompts: [{ content: { text: CONTINUE_PROMPT } }]
+        })
+    })
+
+    it('leaves an idle session closed', async () => {
+        process.env.HAPI_CONTINUE_AFTER_MACHINE_RESTART = '1'
+        expect(await restartMachine({ thinking: false })).toEqual({ resumed: 0, prompts: [] })
+    })
+
+    it('leaves an idle session closed that was sent a prompt while the machine was down', async () => {
+        process.env.HAPI_CONTINUE_AFTER_MACHINE_RESTART = '1'
+        expect(await restartMachine({ thinking: false, promptWhileDown: true })).toMatchObject({
+            resumed: 0,
+            prompts: [{ content: { text: 'hello' } }]
+        })
+    })
+
+    it('is off by default', async () => {
+        expect(await restartMachine({ thinking: true })).toEqual({ resumed: 0, prompts: [] })
     })
 })

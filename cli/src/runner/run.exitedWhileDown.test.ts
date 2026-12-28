@@ -1,0 +1,160 @@
+import { mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
+import { tmpdir } from 'node:os'
+import { join } from 'node:path'
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
+import type { startRunnerControlServer } from './controlServer'
+
+const mocks = vi.hoisted(() => ({
+    controlServer: vi.fn(),
+    getOrCreateMachine: vi.fn(),
+    reportExit: vi.fn(),
+}))
+/** PID -> start marker */
+const processes = vi.hoisted(() => new Map<number, string>())
+
+vi.mock('./controlServer', () => ({ startRunnerControlServer: mocks.controlServer }))
+vi.mock('./controlClient', () => ({
+    isRunnerRunningCurrentlyInstalledHappyVersion: async () => false,
+    stopRunner: async () => {},
+    getInstalledCliMtimeMs: () => undefined,
+    cleanupRunnerState: async () => {},
+}))
+vi.mock('@/persistence', async importOriginal => ({
+    ...await importOriginal<typeof import('@/persistence')>(),
+    acquireRunnerLock: async () => ({}),
+    releaseRunnerLock: async () => {},
+}))
+vi.mock('@/ui/auth', () => ({ authAndSetupMachineIfNeeded: async () => ({ machineId: 'machine' }) }))
+vi.mock('@/ui/logger', () => ({ logger: { debug: vi.fn(), debugLargeJson: vi.fn(), warn: vi.fn() } }))
+vi.mock('@/ui/doctor', () => ({ getEnvironmentInfo: () => ({}) }))
+vi.mock('@/modules/common/cursorModelsPrewarm', () => ({ scheduleCursorModelsPrewarm: () => {} }))
+vi.mock('@/runner/orphanReap', () => ({
+    reapRunnerSpawnedOrphans: async () => null,
+    findStopSessionOrphanTargets: vi.fn(),
+}))
+vi.mock('@/utils/process', async importOriginal => ({
+    ...await importOriginal<typeof import('@/utils/process')>(),
+    isWindows: () => false,
+    isProcessAlive: (pid: number) => processes.has(pid),
+    getSystemBootId: () => BOOT,
+    probeProcessLiveness: (pid: number) => pid === PID_UNCLEAR ? 'unknown' : processes.has(pid) ? 'alive' : 'exited',
+    getProcessStartMarker: (pid: number) => processes.get(pid) ?? null,
+    getProcessThreadGroupId: () => null,
+}))
+vi.mock('@/api/api', () => ({
+    ApiClient: {
+        create: async () => ({
+            getOrCreateMachine: mocks.getOrCreateMachine,
+            machineSyncClient: () => ({
+                setRPCHandlers: vi.fn(),
+                connect: vi.fn(),
+                shutdown: vi.fn(),
+                updateRunnerState: async () => {},
+                reportExitWhileRunnerDown: mocks.reportExit,
+            }),
+        }),
+    },
+}))
+
+import { configuration } from '@/configuration'
+import { startRunner } from './run'
+
+const PID_ALIVE = 5000
+const PID_GONE = 5001
+const PID_UNCLEAR = 5002
+const BOOT = '11111111-1111-4111-8111-111111111111'
+const EARLIER_BOOT = '22222222-2222-4222-8222-222222222222'
+const alive = { requestedSessionId: 'alive', confirmedSessionId: 'alive', pid: PID_ALIVE, processStartMarker: 'generation' }
+const unclear = { requestedSessionId: 'unclear', confirmedSessionId: 'unclear', pid: PID_UNCLEAR, processStartMarker: 'generation' }
+const gone = { requestedSessionId: 'reserved', confirmedSessionId: 'gone', pid: PID_GONE, processStartMarker: 'generation' }
+const pidReused = { requestedSessionId: 'pid reused', confirmedSessionId: 'pid reused', pid: PID_ALIVE, processStartMarker: 'older generation', bootId: EARLIER_BOOT }
+
+describe('sessions that died while no runner was watching', () => {
+    const exited = new Error('process.exit')
+    let home: string
+    let recordsFile: string
+    let verifiedExitsFile: string
+    let requestShutdown: Parameters<typeof startRunnerControlServer>[0]['requestShutdown']
+    const persistedSessions = () => (JSON.parse(readFileSync(recordsFile, 'utf8')) as Array<{ confirmedSessionId: string }>)
+        .map((record) => record.confirmedSessionId)
+    const verifiedExits = () => JSON.parse(readFileSync(verifiedExitsFile, 'utf8'))
+
+    beforeEach(() => {
+        vi.clearAllMocks()
+        processes.clear()
+        processes.set(PID_ALIVE, 'generation')
+        home = mkdtempSync(join(tmpdir(), 'hapi-exited-while-down-'))
+        const stateFile = join(home, 'runner.json')
+        recordsFile = `${stateFile}.resume-processes.json`
+        verifiedExitsFile = `${stateFile}.verified-exits.json`
+        writeFileSync(recordsFile, JSON.stringify([gone, pidReused, alive, unclear]))
+        Object.defineProperty(configuration, 'runnerStateFile', { value: stateFile, configurable: true })
+        vi.spyOn(process, 'on').mockReturnValue(process)
+        vi.spyOn(process, 'exit').mockImplementation(() => { throw exited })
+        vi.stubEnv('HAPI_RUNNER_HANDOFF_FROM_PID', '')
+        vi.stubEnv('HAPI_RUNNER_HEARTBEAT_INTERVAL', '3600000')
+        mocks.controlServer.mockImplementation(async (handlers: Parameters<typeof startRunnerControlServer>[0]) => {
+            requestShutdown = handlers.requestShutdown
+            return { port: 0, stop: async () => {} }
+        })
+    })
+
+    afterEach(() => {
+        vi.restoreAllMocks()
+        vi.unstubAllEnvs()
+        rmSync(home, { recursive: true, force: true })
+    })
+
+    it('stay recorded until the hub has confirmed them, also if the first start after a boot does not reach it', async () => {
+        mocks.getOrCreateMachine.mockRejectedValueOnce(new Error('getaddrinfo EAI_AGAIN'))
+        await expect(startRunner()).rejects.toBe(exited)
+        expect(mocks.reportExit).not.toHaveBeenCalled()
+        expect(persistedSessions()).toEqual(['gone', 'pid reused', 'alive', 'unclear'])
+        expect(verifiedExits()).toEqual(['reserved', 'gone'])
+
+        processes.set(PID_GONE, 'another process')
+        const confirm: Array<() => void> = []
+        mocks.reportExit.mockImplementation(() => new Promise<void>((resolve) => confirm.push(resolve)))
+        mocks.getOrCreateMachine.mockResolvedValue({ id: 'machine-1' })
+        const running = startRunner()
+        await vi.waitFor(() => expect(mocks.reportExit).toHaveBeenCalledTimes(3))
+        expect(mocks.reportExit.mock.calls).toEqual([
+            [{ sid: 'reserved', pid: PID_GONE, processStartMarker: 'generation' }],
+            [{ sid: 'gone', pid: PID_GONE, processStartMarker: 'generation' }],
+            [{ sid: 'pid reused', pid: PID_ALIVE, processStartMarker: 'older generation' }],
+        ])
+
+        confirm[0]!()
+        confirm[2]!()
+        await vi.waitFor(() => expect(persistedSessions()).toEqual(['gone', 'alive', 'unclear']))
+        confirm[1]!()
+        await vi.waitFor(() => expect(persistedSessions()).toEqual(['alive', 'unclear']))
+        expect(verifiedExits()).toEqual(['reserved', 'gone'])
+
+        requestShutdown()
+        await expect(running).rejects.toBe(exited)
+    })
+
+    it.each([
+        { platform: 'linux', isExit: false },
+        { platform: 'darwin', isExit: true },
+    ])('on $platform, a different start time alone proves the exit of a live PID: $isExit', async ({ platform, isExit }) => {
+        vi.spyOn(process, 'platform', 'get').mockReturnValue(platform as NodeJS.Platform)
+        const reused = (id: string, bootId?: string) => ({ ...pidReused, requestedSessionId: id, confirmedSessionId: id, bootId })
+        writeFileSync(recordsFile, JSON.stringify([
+            reused('same boot', BOOT),
+            reused('boot unknown'),
+            { ...gone, requestedSessionId: 'gone' },
+        ]))
+        mocks.reportExit.mockResolvedValue(undefined)
+        mocks.getOrCreateMachine.mockResolvedValue({ id: 'machine-1' })
+        const reported = isExit ? ['same boot', 'boot unknown', 'gone'] : ['gone']
+        const running = startRunner()
+        await vi.waitFor(() => expect(mocks.reportExit).toHaveBeenCalledTimes(reported.length))
+        expect(mocks.reportExit.mock.calls.map(([notice]) => notice.sid)).toEqual(reported)
+        await vi.waitFor(() => expect(persistedSessions()).toEqual([]))
+
+        requestShutdown()
+        await expect(running).rejects.toBe(exited)
+    })
+})
