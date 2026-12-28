@@ -12,6 +12,7 @@ import {
     SESSION_ID_PREFIX_PARAM_DESCRIPTION,
     PEER_DELIVERY_MODE_DESCRIPTION,
     PEER_WAKE_PARAM_DESCRIPTION,
+    PEER_REPLY_VIA_PARAM_DESCRIPTION,
     PEER_WAIT_FOR_REPLY_PARAM_DESCRIPTION,
     LIST_PEERS_INCLUDE_INACTIVE_PARAM_DESCRIPTION,
 } from '@hapi/protocol/sessionCitation';
@@ -72,23 +73,25 @@ export default function hapiPiExtension(pi) {
         String(process.env.HAPI_DISABLE_PEER_TOOLS || '').toLowerCase()
     );
     const mcpUrl = String(process.env.HAPI_PI_MCP_URL || '').trim();
+    const mcpAuthHeaders = { Authorization: 'Bearer ' + String(process.env.HAPI_MCP_TOKEN || '') };
     let peerToolsAvailable = false;
 
-    if (!peerToolsDisabled && mcpUrl) {
+    if (mcpUrl) {
         if (typeof pi.registerMcpServer === 'function') {
             try {
                 pi.registerMcpServer(MCP_SERVER_NAME, {
                     url: mcpUrl,
+                    headers: mcpAuthHeaders,
                     exposure: 'direct',
-                    description: 'HAPI peer-session tools for this HAPI session'
+                    description: 'HAPI tools for this HAPI session'
                 });
-                peerToolsAvailable = true;
+                peerToolsAvailable = !peerToolsDisabled;
             } catch (error) {
                 // Fail closed: without a registered server the citation instruction
                 // below must tell the model that peer tools are unavailable.
-                process.stderr.write('[hapi] Failed to register peer MCP server: ' + (error && error.message ? error.message : String(error)) + '\\n');
+                process.stderr.write('[hapi] Failed to register HAPI MCP server: ' + (error && error.message ? error.message : String(error)) + '\\n');
             }
-        } else if (typeof pi.registerTool === 'function') {
+        } else if (!peerToolsDisabled && typeof pi.registerTool === 'function') {
             try {
                 registerDirectPeerTools(pi, mcpUrl);
                 peerToolsAvailable = true;
@@ -126,6 +129,7 @@ export default function hapiPiExtension(pi) {
         async function callMcpTool(toolName, args, signal) {
             async function doCall(sessionId) {
                 const headers = {
+                    ...mcpAuthHeaders,
                     'Content-Type': 'application/json',
                     'Accept': 'application/json, text/event-stream'
                 };
@@ -161,6 +165,7 @@ export default function hapiPiExtension(pi) {
                 const initRes = await fetch(serverUrl, {
                     method: 'POST',
                     headers: {
+                        ...mcpAuthHeaders,
                         'Content-Type': 'application/json',
                         'Accept': 'application/json, text/event-stream'
                     },
@@ -254,7 +259,8 @@ export default function hapiPiExtension(pi) {
                 message: Type.String({ minLength: 1, description: 'Message text to deliver to the target session' }),
                 deliveryMode: Type.Optional(Type.String({ description: ${JSON.stringify(PEER_DELIVERY_MODE_DESCRIPTION)} })),
                 wake: Type.Optional(Type.Boolean({ description: ${JSON.stringify(PEER_WAKE_PARAM_DESCRIPTION)} })),
-                waitForReply: Type.Optional(Type.Boolean({ description: ${JSON.stringify(PEER_WAIT_FOR_REPLY_PARAM_DESCRIPTION)} }))
+                waitForReply: Type.Optional(Type.Boolean({ description: ${JSON.stringify(PEER_WAIT_FOR_REPLY_PARAM_DESCRIPTION)} })),
+                replyVia: Type.Optional(Type.String({ enum: ['caller', 'hub'], description: ${JSON.stringify(PEER_REPLY_VIA_PARAM_DESCRIPTION)} }))
             }),
             async execute(_toolCallId, params, third, _fourth, fifth) {
                 return await executePeerTool('ping_peer', params, extractSignal(third, fifth));
@@ -305,7 +311,8 @@ export default function hapiPiExtension(pi) {
                 effort: Type.Optional(Type.String({ description: 'Effort override' })),
                 sessionType: Type.Optional(Type.String({ description: 'simple or worktree' })),
                 permissionMode: Type.Optional(Type.String({ description: 'Permission mode for the new session' })),
-                waitForReply: Type.Optional(Type.Boolean({ description: ${JSON.stringify(PEER_WAIT_FOR_REPLY_PARAM_DESCRIPTION)} }))
+                waitForReply: Type.Optional(Type.Boolean({ description: ${JSON.stringify(PEER_WAIT_FOR_REPLY_PARAM_DESCRIPTION)} })),
+                replyVia: Type.Optional(Type.String({ enum: ['caller', 'hub'], description: ${JSON.stringify(PEER_REPLY_VIA_PARAM_DESCRIPTION)} }))
             }),
             async execute(_toolCallId, params, third, _fourth, fifth) {
                 return await executePeerTool('spawn_peer', params, extractSignal(third, fifth));
