@@ -118,7 +118,7 @@ export async function verifiedTask(ledger: Ledger, task: string, session: string
     if (!third.passed || third.action !== 'review') throw new Error('Attempt limit; operator decision required')
     const context = '本次为只读差异审查，无需访问本地仓库。以下为调度器从提交 ' + head +
         ' 的隔离工作树采集的实际 git diff 和沙箱 bun test ' + suite + ' 输出。请基于这些证据审查，不要求执行者自行运行命令。'
-    const reviewInstruction = '回复必须是且仅是一个 JSON 对象（无其他文本、无代码块）：{"kind":"…","reason":"…"}。kind 取值：approve=符合要求且无阻塞问题；implementation=实现需返工；tests=新增回归测试需修正；evidence=证据不足以判断；business=业务或需求问题；permission=缺少审查所需权限。非 approve 必须在 reason 给出具体理由。'
+    const reviewInstruction = '回复必须是且仅是一个 JSON 对象（无其他文本、无代码块）：{"kind":"…","reason":"…"}。kind 取值：approve=符合要求且无阻塞问题；implementation=仅实现需要修改，现有测试已充分；tests=需要补充或修正测试（包括遗漏边界用例）。凡需要改动测试，即使同时要修实现，也优先选 tests，系统将先补测试再修实现。implementation 不允许改测试；evidence=证据不足以判断；business=业务或需求问题；permission=缺少审查所需权限。非 approve 必须在 reason 给出具体理由。'
     const review = await run('review', [
         context,
         '独立审查以下变更与验证证据。按流程必须追加回归测试，任务中的实现范围约束仅针对源文件。' + reviewInstruction,

@@ -133,6 +133,10 @@ test.skipIf(process.platform !== 'darwin')('rework prompt carries the real reaso
         expect(prompt).toContain('+export const x = 2')
         expect(prompt).toContain('禁止新增任何文件')
         expect(f.prompts['review-rework']).toContain('fix x')
+        for (const key of ['review', 'review-rework']) {
+            expect(f.prompts[key]).toContain('遗漏边界用例')
+            expect(f.prompts[key]).toContain('即使同时要修实现，也优先选 tests')
+        }
     } finally { f.close() }
 })
 
