@@ -9,7 +9,7 @@ import {
 
 describe('usage query protocol', () => {
     it('keeps the built-in templates valid', () => {
-        expect(DEFAULT_USAGE_QUERY_TEMPLATES).toHaveLength(6)
+        expect(DEFAULT_USAGE_QUERY_TEMPLATES).toHaveLength(7)
         for (const template of DEFAULT_USAGE_QUERY_TEMPLATES) {
             expect(UsageQueryTemplateSchema.safeParse(template).success).toBe(true)
         }
@@ -18,6 +18,7 @@ describe('usage query protocol', () => {
             'zenmux-subscription',
             'zhipu-coding',
             'minimax-coding',
+            'minimax-m-plan',
             'json-path',
             'json-path'
         ])
@@ -67,6 +68,22 @@ describe('usage query protocol', () => {
         expect(QueryUsageRequestSchema.safeParse({ agent: 'codex', force: 'yes' }).success).toBe(false)
     })
 
+    it('ships the CN M Plan template as an explicit opt-in next to the legacy MiniMax template', () => {
+        const legacy = DEFAULT_USAGE_QUERY_TEMPLATES.find((template) => template.id === 'minimax-coding-plan')!
+        expect(legacy.adapter).toBe('minimax-coding')
+        expect(legacy.request.url).toBe('{{baseOrigin}}/v1/api/openplatform/coding_plan/remains')
+
+        const mPlan = DEFAULT_USAGE_QUERY_TEMPLATES.find((template) => template.id === 'minimax-m-plan')!
+        expect(mPlan).toMatchObject({
+            adapter: 'minimax-m-plan',
+            request: {
+                url: '{{baseOrigin}}/backend/account/token_plan/remains_percent',
+                method: 'GET',
+                headers: { Accept: 'application/json', Authorization: 'Bearer {{apiKey}}' }
+            }
+        })
+    })
+
     it('validates sanitized quota results', () => {
         expect(UsageQueryResultSchema.safeParse({
             agent: 'codex',
@@ -77,5 +94,25 @@ describe('usage query protocol', () => {
             queriedAt: 1_780_000_000_000,
             stale: false
         }).success).toBe(true)
+        expect(UsageQueryResultSchema.safeParse({
+            agent: 'codex',
+            templateId: 'minimax-m-plan',
+            status: 'success',
+            fiveHour: null,
+            sevenDay: { usedPercent: 18, resetsAt: null },
+            queriedAt: 1_780_000_000_000,
+            stale: false,
+            unlimitedWindows: ['fiveHour']
+        }).success).toBe(true)
+        expect(UsageQueryResultSchema.safeParse({
+            agent: 'codex',
+            templateId: 'minimax-m-plan',
+            status: 'success',
+            fiveHour: null,
+            sevenDay: null,
+            queriedAt: 1_780_000_000_000,
+            stale: false,
+            unlimitedWindows: ['hourly']
+        }).success).toBe(false)
     })
 })

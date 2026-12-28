@@ -4,6 +4,7 @@ import { join } from 'node:path'
 import { afterEach, describe, expect, it } from 'vitest'
 import {
     DEFAULT_USAGE_QUERY_TEMPLATES,
+    UsageQueryResultSchema,
     type UsageQueryTemplate
 } from '@hapi/protocol/usageQuery'
 import type { ResolvedUsageCredentials } from './credentials'
@@ -161,6 +162,54 @@ describe('UsageQueryService', () => {
         const forced = await service.query('claude', true)
         expect(forced.status).toBe('error')
         expect(calls).toBe(3)
+    })
+
+    it('keeps the unlimited windows marker from the last success after a forced refresh fails', async () => {
+        root = await mkdtemp(join(tmpdir(), 'hapi-usage-service-'))
+        let now = 1_780_000_000_000
+        let calls = 0
+        const fetchImpl: UsageQueryFetch = async () => {
+            calls += 1
+            if (calls > 1) throw new Error('provider unavailable')
+            return { ok: true, status: 200, text: async () => JSON.stringify({
+                base_resp: { status_code: 0 },
+                model_remains: [{
+                    model_name: 'general',
+                    current_interval_status: 3,
+                    current_weekly_status: 1,
+                    current_weekly_used_percent: '19%',
+                    weekly_end_time: 1797274352477
+                }]
+            }) }
+        }
+        const service = new UsageQueryService({
+            settingsFile: join(root, 'usage-query.json'),
+            now: () => now,
+            fetchImpl,
+            resolveCredentials: async () => credentials
+        })
+        const template = DEFAULT_USAGE_QUERY_TEMPLATES.find((item) => item.id === 'minimax-m-plan')!
+        await service.saveSettings('claude', { enabled: true, templateId: template.id, template })
+        const first = UsageQueryResultSchema.parse(await service.query('claude'))
+        expect(first).toMatchObject({
+            status: 'success',
+            stale: false,
+            fiveHour: null,
+            sevenDay: { usedPercent: 19, resetsAt: 1797274352477 },
+            unlimitedWindows: ['fiveHour']
+        })
+
+        now += 60_000
+        const forced = UsageQueryResultSchema.parse(await service.query('claude', true))
+        expect(forced).toMatchObject({
+            status: 'error',
+            stale: true,
+            error: 'provider unavailable'
+        })
+        expect(forced.unlimitedWindows).toEqual(['fiveHour'])
+        expect(forced.fiveHour).toBeNull()
+        expect(forced.sevenDay).toEqual({ usedPercent: 19, resetsAt: 1797274352477 })
+        expect(calls).toBe(2)
     })
 
     it('does not reuse stale data after switching templates', async () => {

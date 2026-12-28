@@ -153,6 +153,166 @@ describe('usage query executor', () => {
         })
         expect(minimax.fiveHour?.usedPercent).toBe(25)
         expect(minimax.sevenDay?.usedPercent).toBe(50)
+        expect(minimax).not.toHaveProperty('unlimitedWindows')
+    })
+
+    describe('MiniMax CN M Plan (minimax-m-plan)', () => {
+        const mPlan = DEFAULT_USAGE_QUERY_TEMPLATES.find((item) => item.id === 'minimax-m-plan')!
+        const general = (overrides: Record<string, unknown> = {}) => ({
+            model_name: 'general',
+            current_interval_used_percent: '8%',
+            current_interval_status: 1,
+            end_time: 1_796_731_215_319,
+            current_weekly_used_percent: '19%',
+            current_weekly_status: 1,
+            weekly_end_time: 1_797_274_352_477,
+            ...overrides
+        })
+        const run = (body: unknown, fetchChecks?: (url: string, init: Parameters<UsageQueryFetch>[1]) => void) =>
+            executeUsageQueryTemplate('kimi', mPlan, { ...credentials, baseUrl: 'https://api.minimax.cn' }, {
+                fetchImpl: async (url, init) => {
+                    fetchChecks?.(url, init)
+                    return response(body)
+                },
+                now: 123
+            })
+
+        it('requests the token_plan endpoint with the Bearer key and parses the official sample', async () => {
+            const result = await run(
+                { base_resp: { status_code: 0 }, model_remains: [general()] },
+                (url, init) => {
+                    expect(url).toBe('https://api.minimax.cn/backend/account/token_plan/remains_percent')
+                    expect(init.method).toBe('GET')
+                    expect(init.headers.Authorization).toBe('Bearer secret-value')
+                    expect(init.redirect).toBe('error')
+                }
+            )
+            expect(result).toEqual({
+                agent: 'kimi',
+                templateId: 'minimax-m-plan',
+                status: 'success',
+                fiveHour: { usedPercent: 8, resetsAt: 1_796_731_215_319 },
+                sevenDay: { usedPercent: 19, resetsAt: 1_797_274_352_477 },
+                queriedAt: 123,
+                stale: false
+            })
+        })
+
+        it('reports exhausted windows (status 2) with their used percent', async () => {
+            // status 2 wins over a conflicting 8% and over a missing weekly percent.
+            const { current_weekly_used_percent: _ignored, ...withoutWeeklyPercent } = general()
+            const result = await run({
+                base_resp: { status_code: 0 },
+                model_remains: [{
+                    ...withoutWeeklyPercent,
+                    current_interval_used_percent: '8%',
+                    current_interval_status: 2,
+                    current_weekly_status: 2
+                }]
+            })
+            expect(result.fiveHour?.usedPercent).toBe(100)
+            expect(result.sevenDay?.usedPercent).toBe(100)
+            expect(result).not.toHaveProperty('unlimitedWindows')
+        })
+
+        it('rejects hex percentages and keeps decimals like 99.8% unrounded', async () => {
+            await expect(run({
+                base_resp: { status_code: 0 },
+                model_remains: [general({ current_interval_used_percent: '0x1f%', current_weekly_used_percent: '0x64%' })]
+            })).rejects.toThrow('no configured quota windows')
+
+            const decimal = await run({
+                base_resp: { status_code: 0 },
+                model_remains: [general({ current_interval_used_percent: '99.8%', current_weekly_used_percent: '0x1f%' })]
+            })
+            expect(decimal.fiveHour).toEqual({ usedPercent: 99.8, resetsAt: 1_796_731_215_319 })
+            expect(decimal.sevenDay).toBeNull()
+            expect(decimal).not.toHaveProperty('unlimitedWindows')
+        })
+
+        it('distinguishes unlimited (status 3) from unknown via unlimitedWindows', async () => {
+            const weeklyUnlimited = await run({
+                base_resp: { status_code: 0 }, model_remains: [general({ current_weekly_status: 3, current_weekly_used_percent: 0 })] })
+            expect(weeklyUnlimited.fiveHour?.usedPercent).toBe(8)
+            expect(weeklyUnlimited.sevenDay).toBeNull()
+            expect(weeklyUnlimited.unlimitedWindows).toEqual(['sevenDay'])
+
+            const bothUnlimited = await run({
+                base_resp: { status_code: 0 },
+                model_remains: [general({ current_interval_status: 3, current_weekly_status: 3 })]
+            })
+            expect(bothUnlimited).toMatchObject({
+                status: 'success', fiveHour: null, sevenDay: null, unlimitedWindows: ['fiveHour', 'sevenDay']
+            })
+        })
+
+        it('fails when every window is unknown rather than reporting success', async () => {
+            const unknown = [
+                { base_resp: { status_code: 0 } },
+                { base_resp: { status_code: 0 }, model_remains: [] },
+                { base_resp: { status_code: 0 }, model_remains: [{ model_name: 'other', current_interval_used_percent: '8%', current_interval_status: 1 }] },
+                { base_resp: { status_code: 0 }, model_remains: [general({ current_interval_status: 0, current_weekly_status: 0 })] },
+                // Missing status/percent fields.
+                { base_resp: { status_code: 0 }, model_remains: [{ model_name: 'general', current_interval_status: 1, end_time: 1_796_731_215_319 }] },
+                { base_resp: { status_code: 0 }, model_remains: [general({ current_interval_used_percent: 'abc', current_weekly_used_percent: 120 })] },
+                { base_resp: { status_code: 0 }, model_remains: [general({ current_interval_used_percent: -1, current_weekly_used_percent: null })] },
+                { base_resp: { status_code: 0 }, model_remains: [general({ current_interval_used_percent: {}, current_weekly_used_percent: '' })] }
+            ]
+            for (const body of unknown) {
+                await expect(run(body)).rejects.toThrow('no configured quota windows')
+            }
+        })
+
+        it('never turns an invalid window into an available value', async () => {
+            const result = await run({
+                base_resp: { status_code: 0 }, model_remains: [general({ current_weekly_status: 4, current_weekly_used_percent: '150%' })] })
+            expect(result.fiveHour?.usedPercent).toBe(8)
+            expect(result.sevenDay).toBeNull()
+            expect(result).not.toHaveProperty('unlimitedWindows')
+        })
+
+        it('rejects non-zero, missing and malformed business status codes', async () => {
+            for (const body of [
+                { base_resp: { status_code: 1004 }, model_remains: [general()] },
+                { base_resp: {}, model_remains: [general()] },
+                { model_remains: [general()] }
+            ]) {
+                await expect(run(body)).rejects.toThrow('unexpected business status')
+            }
+        })
+
+        it('does not fall back to the legacy remaining-percent shape', async () => {
+            const legacyShape = {
+                base_resp: { status_code: 0 },
+                model_remains: [{
+                    model_name: 'general',
+                    current_interval_remaining_percent: 92,
+                    end_time: 1_796_731_215_319,
+                    current_weekly_status: 1,
+                    current_weekly_remaining_percent: 50,
+                    weekly_end_time: 1_797_274_352_477
+                }]
+            }
+            await expect(run(legacyShape)).rejects.toThrow('no configured quota windows')
+        })
+
+        it('keeps the legacy minimax-coding adapter on remaining percentages (92 remaining = 8 used)', async () => {
+            const legacy = DEFAULT_USAGE_QUERY_TEMPLATES.find((item) => item.id === 'minimax-coding-plan')!
+            const runLegacy = (item: Record<string, unknown>, body: Record<string, unknown> = {}) =>
+                executeUsageQueryTemplate('claude', legacy, credentials, {
+                    fetchImpl: async (url, init) => {
+                        expect(url).toBe('https://provider.example/v1/api/openplatform/coding_plan/remains')
+                        expect(init.headers.Authorization).toBe('Bearer secret-value')
+                        return response({ ...body, model_remains: [{ model_name: 'general', end_time: 1_796_731_215_319, weekly_end_time: 1_797_274_352_477, ...item }] })
+                    }
+                })
+
+            const withWeekly = await runLegacy({ current_interval_remaining_percent: 92, current_weekly_remaining_percent: '81', current_weekly_status: 1 })
+            expect(withWeekly.fiveHour).toEqual({ usedPercent: 8, resetsAt: 1_796_731_215_319 })
+            expect(withWeekly.sevenDay).toEqual({ usedPercent: 19, resetsAt: 1_797_274_352_477 })
+
+            await expect(runLegacy({ current_interval_remaining_percent: 92 }, { base_resp: { status_code: 1004 } })).rejects.toThrow('unexpected business status')
+        })
     })
 
     it('rejects cross-origin URLs and API keys embedded in URLs', async () => {

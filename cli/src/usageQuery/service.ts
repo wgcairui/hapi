@@ -128,6 +128,7 @@ function emptyResult(agent: UsageQueryAgent, templateId: string, now: number, er
         sevenDay: previous?.sevenDay ?? null,
         queriedAt: now,
         stale: Boolean(previous),
+        ...(previous?.unlimitedWindows ? { unlimitedWindows: [...previous.unlimitedWindows] } : {}),
         error
     }
 }

@@ -4,6 +4,7 @@ import type {
     UsageQueryResult,
     UsageQueryTemplate,
     UsageQueryWindow,
+    UsageQueryWindowKey,
     UsageQueryWindowSpec
 } from '@hapi/protocol/usageQuery'
 import {
@@ -166,6 +167,15 @@ function clampPercent(value: number): number {
     return Math.min(100, Math.max(0, Math.round(value)))
 }
 
+/** Strict decimal percentage string such as `"8%"`. Rejects non-strings, hex, scientific notation, out-of-range values; never rounds or clamps to 100. */
+function parseUsedPercent(value: unknown): number | null {
+    if (typeof value !== 'string') return null
+    const text = value.trim()
+    if (!/^\d+(?:\.\d+)?%$/.test(text)) return null
+    const number = Number(text.slice(0, -1))
+    return Number.isFinite(number) && number >= 0 && number <= 100 ? number : null
+}
+
 async function readBoundedResponseText(response: FetchResponseLike): Promise<string> {
     const reader = response.body?.getReader()
     if (!reader) {
@@ -297,12 +307,22 @@ function normalizeZhipuWindows(body: unknown): { fiveHour: UsageQueryWindow | nu
     return { fiveHour, sevenDay }
 }
 
-function normalizeMiniMaxWindows(body: unknown): { fiveHour: UsageQueryWindow | null; sevenDay: UsageQueryWindow | null } {
+/** Both MiniMax endpoints expose windows under `model_remains[].model_name === 'general'`; bare window objects are not accepted. */
+function findMiniMaxGeneralRemain(body: unknown): Record<string, unknown> | null {
     const remains = getUsageJsonPath(body, 'model_remains')
-    if (!Array.isArray(remains)) return emptyUsageWindows()
-    const general = remains.find((item) => item && typeof item === 'object' && (item as Record<string, unknown>).model_name === 'general')
-    if (!general || typeof general !== 'object') return emptyUsageWindows()
-    const item = general as Record<string, unknown>
+    if (!Array.isArray(remains)) return null
+    const general = remains.find((entry) => Boolean(entry) && typeof entry === 'object' && (entry as Record<string, unknown>).model_name === 'general')
+    return general ? general as Record<string, unknown> : null
+}
+
+function normalizeMiniMaxWindows(body: unknown): { fiveHour: UsageQueryWindow | null; sevenDay: UsageQueryWindow | null } {
+    // The legacy endpoint may omit `base_resp`/`interval_status`, but a present non-zero business status must never be reported as success.
+    const businessStatus = getUsageJsonPath(body, 'base_resp.status_code')
+    if (businessStatus !== undefined && businessStatus !== null && parseNumber(businessStatus) !== 0) {
+        throw new UsageQueryExecutionError('Usage provider returned an unexpected business status')
+    }
+    const item = findMiniMaxGeneralRemain(body)
+    if (!item) return emptyUsageWindows()
     const fiveRemaining = parseNumber(item.current_interval_remaining_percent)
     const fiveHour = fiveRemaining === null ? null : {
         usedPercent: clampPercent(100 - fiveRemaining),
@@ -317,16 +337,50 @@ function normalizeMiniMaxWindows(body: unknown): { fiveHour: UsageQueryWindow | 
     return { fiveHour, sevenDay }
 }
 
+function normalizeMiniMaxMPlanWindows(body: unknown) {
+    // `base_resp.status_code` must be exactly 0; missing or non-zero means the payload is not a successful usage response.
+    if (parseNumber(getUsageJsonPath(body, 'base_resp.status_code')) !== 0) {
+        throw new UsageQueryExecutionError('Usage provider returned an unexpected business status')
+    }
+    // Shares the `general` lookup with the legacy endpoint; bare window objects are not accepted.
+    const item = findMiniMaxGeneralRemain(body)
+    if (!item) return emptyUsageWindows()
+
+    const unlimitedWindows: UsageQueryWindowKey[] = []
+    const window = (key: UsageQueryWindowKey, usedPath: string, statusPath: string, resetPath: string): UsageQueryWindow | null => {
+        const status = parseNumber(getUsageJsonPath(item, statusPath))
+        if (status === 3) {
+            unlimitedWindows.push(key)
+            return null
+        }
+        // 2 = exhausted: always 100% used, even if the percent is missing or inconsistent.
+        if (status === 2) {
+            return { usedPercent: 100, resetsAt: parseResetTimestamp(getUsageJsonPath(item, resetPath), 'milliseconds') }
+        }
+        // 1 = normal: requires a strict percent string; any other or missing status is unknown.
+        if (status !== 1) return null
+        const used = parseUsedPercent(getUsageJsonPath(item, usedPath))
+        if (used === null) return null
+        return { usedPercent: used, resetsAt: parseResetTimestamp(getUsageJsonPath(item, resetPath), 'milliseconds') }
+    }
+    return {
+        fiveHour: window('fiveHour', 'current_interval_used_percent', 'current_interval_status', 'end_time'),
+        sevenDay: window('sevenDay', 'current_weekly_used_percent', 'current_weekly_status', 'weekly_end_time'),
+        unlimitedWindows
+    }
+}
+
 function normalizeAdapterWindows(
     body: unknown,
     adapter: UsageQueryAdapter,
     template: UsageQueryTemplate
-): { fiveHour: UsageQueryWindow | null; sevenDay: UsageQueryWindow | null } {
+): Pick<UsageQueryResult, 'fiveHour' | 'sevenDay' | 'unlimitedWindows'> {
     switch (adapter) {
         case 'kimi-coding': return normalizeKimiWindows(body)
         case 'zenmux-subscription': return normalizeZenMuxWindows(body)
         case 'zhipu-coding': return normalizeZhipuWindows(body)
         case 'minimax-coding': return normalizeMiniMaxWindows(body)
+        case 'minimax-m-plan': return normalizeMiniMaxMPlanWindows(body)
         case 'json-path':
         default:
             return {
@@ -409,8 +463,10 @@ export async function executeUsageQueryTemplate(
             throw new UsageQueryExecutionError('Usage response was not valid JSON')
         }
 
-        const { fiveHour, sevenDay } = normalizeAdapterWindows(body, template.adapter, template)
-        if (!fiveHour && !sevenDay) throw new UsageQueryExecutionError('Usage response contained no configured quota windows')
+        const { fiveHour, sevenDay, unlimitedWindows = [] } = normalizeAdapterWindows(body, template.adapter, template)
+        if (!fiveHour && !sevenDay && unlimitedWindows.length === 0) {
+            throw new UsageQueryExecutionError('Usage response contained no configured quota windows')
+        }
 
         return {
             agent,
@@ -419,7 +475,8 @@ export async function executeUsageQueryTemplate(
             fiveHour,
             sevenDay,
             queriedAt: options.now ?? Date.now(),
-            stale: false
+            stale: false,
+            ...(unlimitedWindows.length > 0 ? { unlimitedWindows } : {})
         }
     } finally {
         dispose()
