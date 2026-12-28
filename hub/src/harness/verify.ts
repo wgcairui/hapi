@@ -1,3 +1,4 @@
+import { createHash } from 'node:crypto'
 import { execFileSync, spawnSync } from 'node:child_process'
 import { lstatSync, mkdtempSync, readFileSync, realpathSync, rmSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
@@ -21,9 +22,21 @@ export function checkedFile(root: string, head: string, allowed: string) {
         realpathSync(file) !== file || !lstatSync(file).isFile() || lstatSync(file).size > 128000) {
         throw new Error('Review worktree manually')
     }
+    const text = readFileSync(file, 'utf8')
+    if (allowed.endsWith('.test.ts')) {
+        const original = git(root, 'show', head + ':' + allowed)
+        if (!text.startsWith(original) || !text.slice(original.length).trim()) {
+            throw new Error('Existing tests changed')
+        }
+    }
     const diff = git(root,'diff','--no-ext-diff','--no-textconv','HEAD','--',allowed)
     if (!diff || diff.length > 30000) throw new Error('Diff requires manual review')
-    return { text: readFileSync(file, 'utf8'), diff }
+    return { text, diff }
+}
+
+// A checkout is mutable between a check, a restart and a phone decision.
+export function verificationDigest(tests: string, source: string) {
+    return createHash('sha256').update(JSON.stringify([tests, source])).digest('hex')
 }
 
 export function verify(source: string, implementation: string, test: string) {

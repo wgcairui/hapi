@@ -82,6 +82,7 @@ export class Budget {
 
     /** Percentage points still available, or `null` when unknown/unusable. */
     remaining(pool: string, now: number): number | null {
+        if (!Number.isFinite(this.ttlMs)) return null;
         const state = this.pools.get(pool);
         if (!state) return null;
         let available = 100

@@ -1,3 +1,4 @@
+import { Ledger } from './ledger'
 import { openPhone } from './phone'
 import { processPhone } from './phoneWorker'
 import { existsSync, lstatSync, readFileSync, renameSync, writeFileSync } from 'node:fs'
@@ -56,17 +57,50 @@ export async function poll(home: string, receive = intake, execute = dispatch) {
     }
 }
 
+// Called once by the sole launchd worker, before it starts claiming jobs.
+// Invalidate the phone challenge before releasing a never-authorized reservation.
+export function recoverPhone(home: string, phone: NonNullable<ReturnType<typeof openPhone>>) {
+    const { store, config: { session } } = phone
+    const old = store.current(session)
+    if (!old || !['waiting','running','approved','review','accepting'].includes(old.state)) return
+    const ledger = new Ledger(join(home, 'dispatch.sqlite'))
+    try {
+        phone.db.transaction(() => {
+            if (store.current(session)?.state !== old.state) {
+                store.move(old.id,'approved','failed','重启时审批发生变化，请人工核查。',Date.now())
+                store.move(old.id,'accepting','failed','重启时验收发生变化，请人工核查。',Date.now())
+                return
+            }
+            const task = ledger.db.query<{id:string,status:string},[string]>(
+                'SELECT id,status FROM tasks WHERE dedup_key=?'
+            ).get(JSON.stringify([session,old.id]))
+            if (old.state === 'accepting' && task?.status === 'completed') {
+                store.move(old.id,old.state,'completed','已验收，未提交。',Date.now())
+                return
+            }
+            const active = task ? ledger.db.query<{id:string,status:string},[string]>(
+                "SELECT id,status FROM attempts WHERE task_id=? AND status IN ('delivered','consumed')"
+            ).all(task.id) : []
+            const waiting = old.state === 'waiting' && active.length === 1 && active[0]!.status === 'delivered'
+            if (task?.status === 'running' && (waiting || active.length === 0)) {
+                if (waiting) {
+                    ledger.noteStop(active[0]!.id,'not-approved')
+                    if (!ledger.failAttempt(active[0]!.id)) throw new Error('Reservation changed')
+                }
+                store.move(old.id,old.state,'queued','调度器重启，恢复已确认的步骤并重新请求审批。',Date.now())
+            } else {
+                store.move(old.id,old.state,'failed','调度器重启，执行结果不明，请人工核查。',Date.now())
+            }
+        }).immediate()
+    } finally { ledger.close() }
+}
+
 if (import.meta.main) {
     process.umask(0o077)
     process.env.HAPI_RESIDENT_OPERATOR = '1'
     const home = join(homedir(), '.hapi-personal')
     const phone = openPhone(home)
-    if (phone) {
-        const old = phone.store.current(phone.config.session)
-        if (old && old.state !== 'queued') {
-            phone.store.move(old.id,old.state,'failed','调度器重启，任务中断。请核查，未自动重试。',Date.now())
-        }
-    }
+    if (phone) recoverPhone(home, phone)
     for (;;) {
         try {
             if (phone) await processPhone(home, phone)
