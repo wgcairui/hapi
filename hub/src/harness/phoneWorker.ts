@@ -139,6 +139,8 @@ export async function processPhone(home: string, channel: Channel, options?: Pro
             reason === 'Denied' ? '审批被拒绝，任务已停止' :
             reason === 'Acceptance decision missing' ? '验收超时，已换新码仍未验收，任务已停止' :
             reason === 'Acceptance failed' ? '验收失败：最终改动与审查时不一致或任务未完成，请核查后再派单' :
+            reason === 'Review worktree manually' ? '改动越出批准范围或工作树已改变，需人工核查。' :
+            reason === 'Unconfirmed execution. Inspect receipts before retrying' ? '执行结果未确认，请核查执行记录，禁止直接重试。' :
             reason === 'Existing tests changed' ? '原测试被改动，已停止。只允许追加回归测试。' :
             reason === 'No reproducible regression' ? '回归测试未复现问题，未修改实现。' :
             reason === 'Independent review requires operator' ? '独立审查未通过，需要人工核查。' :

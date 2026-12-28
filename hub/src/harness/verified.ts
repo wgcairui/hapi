@@ -56,18 +56,21 @@ export async function verifiedTask(ledger: Ledger, task: string, session: string
     if (second.action !== 'consult' || !second.handoff || first.failure !== second.failure) {
         throw new Error('Inconsistent failure; operator required')
     }
-    const plan = await run('plan', '相同回归测试在两个隔离目录均失败。请给出最小修复方案及边界，不执行工具。\n' +
+    const plan = await run('plan', '仅给出简短方案，不超过 150 字。相同回归测试在两个隔离目录均失败。请给出最小修复方案及边界，不执行工具。\n' +
         second.handoff + '\n两次验证的末尾：\n' + first.evidence.slice(-1100) + '\n' + second.evidence.slice(-1100), 'two-failed-checks', 'plan')
     const fixed = await run('implement', [
-        '只修改 ' + source + '。不要编辑测试，调度器会复用首轮测试。禁止提交。',
+        '只修改 ' + source + '。在全新基线上完成完整修复。禁止新增任何文件、脚本或修改测试，原始验证输出由调度器运行测试后提供，无需自行运行或申请命令权限。',
         question, '失败证据及测试差异：', second.handoff, second.evidence.slice(-1100), '专家建议：', plan.reply
     ].join('\n'), 'expert-handoff', 'implement')
     if (!fixed.cwd || fixed.effective !== red.effective) throw new Error('Implementation binding changed')
     const code = checkedFile(fixed.cwd, head, source)
     const third = check(3, code.text, code.diff)
     if (!third.passed || third.action !== 'review') throw new Error('Attempt limit; operator decision required')
+    const context = '本次为只读差异审查，无需访问本地仓库。以下为调度器从提交 ' + head +
+        ' 的隔离工作树采集的实际 git diff 和沙箱 bun test ' + suite + ' 输出。请基于这些证据审查，不要求执行者自行运行命令。'
     const review = await run('review', [
-        '独立审查以下变更与验证证据。按流程必须追加回归测试，任务中的实现范围约束仅针对源文件。只有符合要求且无阻塞问题才在首行单独写 APPROVE，否则首行单独写 BLOCK，下一行说明原因。如新增断言本身错误，请明确说明测试错误及期望值。',
+        context,
+        '独立审查以下变更与验证证据。按流程必须追加回归测试，任务中的实现范围约束仅针对源文件。只有符合要求且无阻塞问题才在首行单独写 APPROVE，否则首行单独写 BLOCK，下一行说明原因。若必须修改新增测试，第二行开头必须写 TEST: 并说明问题。其他意见不要写此标记。',
         question, tests.diff, code.diff, third.evidence
     ].join('\n'), 'verified-diff', 'review')
     // Independent review: APPROVE accepts. A first-line BLOCK that carries a real
@@ -88,7 +91,7 @@ export async function verifiedTask(ledger: Ledger, task: string, session: string
         if (reason === '') throw new Error('Independent review requires operator')
         // A bad assertion can make the correct fix fail. Only replace the new
         // tests, in a fresh checkout with separate approval and a new red check.
-        if (/测试|断言|\b(?:tests?|assertions?)\b/i.test(reason)) {
+        if (/^TEST[:：]/.test(reason)) {
             testKey = 'regression-rework'
             const corrected = await run('implement', [
                 '测试先行。只改 ' + suite + '。这是新副本，用 edit 在末尾追加纠正后的回归测试。保留原文件全部字节，禁止改实现。',
@@ -99,7 +102,7 @@ export async function verifiedTask(ledger: Ledger, task: string, session: string
             if (check(5, before, tests.diff).passed) throw new Error('No reproducible regression')
         }
         const reworked = await run('implement', [
-            '只修改 ' + source + '。不要编辑测试，调度器会复用首轮测试。禁止提交。',
+            '只修改 ' + source + '。在全新基线上完成完整修复。禁止新增任何文件、脚本或修改测试，原始验证输出由调度器运行测试后提供，无需自行运行或申请命令权限。',
             question, '独立审查 BLOCK，理由：', reason, '当前测试差异：', tests.diff, '前一轮实现差异：', code.diff
         ].join('\n'), 'review-blocked', 'implement-rework')
         if (!reworked.cwd || reworked.effective !== fixed.effective) throw new Error('Implementation binding changed')
@@ -107,6 +110,7 @@ export async function verifiedTask(ledger: Ledger, task: string, session: string
         evidence = check(4, reworkCode.text, reworkCode.diff)
         if (!evidence.passed || evidence.action !== 'review') throw new Error('Attempt limit; operator decision required')
         verdict = await run('review', [
+            context, '上次阻塞意见：', reason,
             '独立审查以下变更与验证证据。按流程必须追加回归测试，任务中的实现范围约束仅针对源文件。只有符合要求且无阻塞问题才在首行单独写 APPROVE，否则首行写 BLOCK 并说明原因。',
             question, tests.diff, reworkCode.diff, evidence.evidence
         ].join('\n'), 'verified-diff', 'review-rework')

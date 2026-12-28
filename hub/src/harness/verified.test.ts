@@ -21,7 +21,7 @@ interface Fixture {
     close: () => void
 }
 
-const REASON = '缺少边界条件处理，需补齐'
+const REASON = '测试已覆盖，修复缺少边界条件处理，需补齐'
 
 async function fixture(replyFor: (key: string) => string, onRework?: (repair: string) => void): Promise<Fixture> {
     const root = realpathSync(mkdtempSync(join(tmpdir(), 'hapi-verified-')))
@@ -95,7 +95,7 @@ test.skipIf(process.platform !== 'darwin')('rework prompt carries the real reaso
         const prompt = f.prompts['implement-rework']
         expect(prompt).toContain(REASON)
         expect(prompt).toContain('+export const x = 2')
-        expect(prompt).toContain('不要编辑测试')
+        expect(prompt).toContain('禁止新增任何文件')
         expect(f.prompts['review-rework']).toContain('fix x')
     } finally { f.close() }
 })
@@ -132,7 +132,7 @@ test.skipIf(process.platform !== 'darwin')('failed check-4 after rework stops fo
 })
 
 test.skipIf(process.platform !== 'darwin')('incorrect assertion requires a separately authorized red regression before rework', async () => {
-    const f = await fixture(key => key === 'review' ? 'BLOCK\n测试断言错误' : 'APPROVE')
+    const f = await fixture(key => key === 'review' ? 'BLOCK\nTEST: 测试断言错误' : 'APPROVE')
     try {
         await verifiedTask(f.ledger,f.task,'s',f.head,'x.ts','fix x',async (role,prompt,trigger,key) => {
             const result = await f.run(role,prompt,trigger,key)
