@@ -60,6 +60,25 @@ test('control input is transcript history during CLI reconnect', async () => {
         },
         markMessagesInvoked: (...args:unknown[]) => expect(args[3]).toEqual({agentDelivered:false})
     }
-    SyncEngine.prototype.phoneMessage.call({store:{messages}, eventPublisher:{emit:()=>{}}} as unknown as SyncEngine,
+    SyncEngine.prototype.phoneMessage.call({store:{messages}, sessionCache:{syncReadState:()=>{}}, eventPublisher:{emit:()=>{}}} as unknown as SyncEngine,
         'phone','批准 00000000','local')
+})
+
+test('phone receipts update the native session head before emitting a final Pi message', async () => {
+    const { SyncEngine } = await import('../sync/syncEngine')
+    const calls: string[] = []
+    const engine = {
+        store: {messages: {addMessage: (_: string,content: unknown) => ({id:'m',seq:2,createdAt:12,invokedAt:12,content})}},
+        sessionCache: {syncReadState:(session: string) => calls.push(session)},
+        eventPublisher: {emit: (event: unknown) => {
+            calls.push('emit')
+            expect(event).toMatchObject({type:'message-received',sessionId:'phone',message:{
+                invokedAt:12,content:{role:'agent',meta:{sentFrom:'cli'},content:{
+                    type:'codex',data:{type:'message',message:'approval',streamSnapshot:true,id:expect.any(String)}
+                }}
+            }})
+        }}
+    }
+    SyncEngine.prototype.phoneMessage.call(engine as unknown as SyncEngine,'phone','approval')
+    expect(calls).toEqual(['phone','emit'])
 })

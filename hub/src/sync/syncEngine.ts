@@ -3321,13 +3321,24 @@ export class SyncEngine {
     phoneMessage(sessionId: string, text: string, localId?: string) {
         const content = localId
             ? { role: 'user', content: { type: 'text', text }, meta: { sentFrom: 'cli' } }
-            : { role: 'agent', content: { type: 'codex', data: { type: 'message', message: text } } }
+            : {
+                role: 'agent', meta: { sentFrom: 'cli' },
+                content: { type: 'codex', data: {
+                    type: 'message', message: text, id: 'phone-' + randomUUID(), streamSnapshot: true
+                } }
+            }
         const message = this.store.messages.addMessage(sessionId, content, localId)
         if (localId) {
             this.store.messages.markMessagesInvoked(sessionId, [localId], message.createdAt, { agentDelivered: false })
             message.invokedAt = message.createdAt
         }
-        this.eventPublisher.emit({ type: 'message-received', sessionId, message })
+        // Refresh the native session head as for CLI messages. A missed SSE frame
+        // must be recoverable by the client's session read-state reconciliation.
+        this.sessionCache.syncReadState(sessionId)
+        const { id, seq, contentRevision, createdAt, receivedAt, invokedAt } = message
+        this.eventPublisher.emit({ type: 'message-received', sessionId, message: {
+            id, seq, contentRevision, createdAt, receivedAt, invokedAt, localId: message.localId, content: message.content
+        } })
     }
 
     async sendMessage(
