@@ -241,6 +241,18 @@ An error result keeps the last successful windows when one exists and marks the
 result `stale: true`; a failed attempt is still recorded in `queriedAt`. The
 Runner suppresses automatic retries for 30 seconds after a failed refresh.
 
+The existing `minimax-coding-plan` template is unchanged. To query MiniMax
+M Plan (China), explicitly select `minimax-m-plan` with a provider base origin
+of `https://api.minimax.cn`. The Runner sends a same-origin
+`GET /backend/account/token_plan/remains_percent`. Neither template
+selects a model or enables automatic routing.
+
+For M Plan, an exhausted window has `usedPercent: 100`. A null window is
+unlimited if its key (`fiveHour` or `sevenDay`) appears in the optional
+`unlimitedWindows` array, otherwise its status is unknown. Stale results
+retain the last successful markers. Upgrade the Hub before the Runner
+because older Hubs reject unrecognized result fields.
+
 Note the spawn response is discriminated on `type`, not HTTP status — a failed
 spawn is still HTTP 200. Stable spawn failure codes are
 `agent_unavailable`, `runner_upgrade_required`, and

@@ -10,7 +10,8 @@ export const UsageQueryAdapterSchema = z.enum([
     'kimi-coding',
     'zenmux-subscription',
     'zhipu-coding',
-    'minimax-coding'
+    'minimax-coding',
+    'minimax-m-plan'
 ])
 export type UsageQueryAdapter = z.infer<typeof UsageQueryAdapterSchema>
 
@@ -95,6 +96,9 @@ export const UsageQueryWindowSchema = z.object({
 
 export type UsageQueryWindow = z.infer<typeof UsageQueryWindowSchema>
 
+export const UsageQueryWindowKeySchema = z.enum(['fiveHour', 'sevenDay'])
+export type UsageQueryWindowKey = z.infer<typeof UsageQueryWindowKeySchema>
+
 export const UsageQueryResultSchema = z.object({
     agent: UsageQueryAgentSchema,
     templateId: z.string(),
@@ -103,6 +107,8 @@ export const UsageQueryResultSchema = z.object({
     sevenDay: UsageQueryWindowSchema.nullable(),
     queriedAt: z.number(),
     stale: z.boolean(),
+    /** Windows the provider reports as unlimited (their slot stays null). Absent when empty. */
+    unlimitedWindows: z.array(UsageQueryWindowKeySchema).optional(),
     error: z.string().max(500).optional()
 }).strict()
 
@@ -207,6 +213,22 @@ export const DEFAULT_USAGE_QUERY_TEMPLATES: readonly UsageQueryTemplate[] = [
         adapter: 'minimax-coding',
         request: {
             url: '{{baseOrigin}}/v1/api/openplatform/coding_plan/remains',
+            method: 'GET',
+            headers: {
+                Accept: 'application/json',
+                Authorization: 'Bearer {{apiKey}}'
+            }
+        },
+        fiveHour: {},
+        sevenDay: {}
+    },
+    {
+        id: 'minimax-m-plan',
+        name: 'MiniMax M Plan (CN)',
+        description: 'Opt-in MiniMax 国内 M Plan token_plan windows (used percent + status; unlimited reported separately).',
+        adapter: 'minimax-m-plan',
+        request: {
+            url: '{{baseOrigin}}/backend/account/token_plan/remains_percent',
             method: 'GET',
             headers: {
                 Accept: 'application/json',
