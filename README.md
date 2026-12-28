@@ -1,5 +1,7 @@
 # HAPI
 
+**个人开发工作台** · [二次开发方案](plans/personal-harness/README.md) · [任务清单](plans/personal-harness/tasks.md) · [远程接入](plans/personal-harness/remote.md)
+
 Run official Claude Code / Codex / Cursor Agent / Grok Build / OpenCode / Kimi / Copilot / Antigravity / Pi / DeepSeek Harness sessions and control them remotely through native iOS / Android apps, Web / PWA, or Telegram Mini App.
 
 > **Why HAPI?** HAPI is a local-first alternative to Happy. See [Why Not Happy?](docs/guide/why-hapi.md) for the key differences.
