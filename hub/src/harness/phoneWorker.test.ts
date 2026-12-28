@@ -153,3 +153,16 @@ test('second acceptance timeout fails the task with a distinct message', async (
         expect(gate.decisions.filter(d => d.includes('独立审查'))).toHaveLength(2)
     } finally { fx.cleanup() }
 },20000)
+
+test('editing existing tests stops before consultation or implementation', async () => {
+    const fx = setupPhoneRepo()
+    try {
+        writeFileSync(fx.home+'-red/x.test.ts', '// suite changed\n')
+        receivePhone(fx.config,fx.store,'派单 test x fix','scope')
+        const gate = autoDecide(fx, () => 'approve')
+        try { await processPhone(fx.home,fx.channel) } finally { gate.stop() }
+        expect(fx.store.current('s')?.state).toBe('failed')
+        expect(fx.store.current('s')?.detail).toContain('原测试被改动')
+        expect(gate.decisions).toHaveLength(1)
+    } finally { fx.cleanup() }
+},20000)

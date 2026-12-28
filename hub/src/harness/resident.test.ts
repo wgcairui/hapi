@@ -47,7 +47,7 @@ for (const mode of ['pass','fail','blocked']) {
             git('-c','user.name=Test','-c','user.email=test@example.invalid','commit','-qm','base')
             const head = git('rev-parse','HEAD')
             git('worktree','add','-q','--detach',root+'-repair',head)
-            writeFileSync(join(root,'x.test.ts'),"import {test,expect} from 'bun:test'; import {x} from './x'; test('value',()=>expect(x).toBe(2))")
+            writeFileSync(join(root,'x.test.ts'),"// suite\nimport {test,expect} from 'bun:test'; import {x} from './x'; test('value',()=>expect(x).toBe(2))")
             writeFileSync(join(root+'-repair','x.ts'),'export const x = '+(mode === 'fail' ? 3 : 2))
             const calls:string[] = []
             const start = () => verifiedTask(ledger,task,'s',head,'x.ts','fix x',async (role,prompt,_,key) => {

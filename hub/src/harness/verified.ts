@@ -14,7 +14,7 @@ export async function verifiedTask(ledger: Ledger, task: string, session: string
     const policy = new Escalation(ledger.db)
     ledger.addStep(task, {key:'verified'})
     const red = await run('implement', [
-        '测试先行。只改 ' + suite + '，在文件末尾追加一个独立的 bun:test 回归测试，不能删改原测试。',
+        '测试先行。只改 ' + suite + '，在文件末尾追加一个独立的 bun:test 回归测试，必须用 edit 精确匹配末尾几行并原样保留再追加，禁止用 write 重写全文。',
         '读 ' + source + ' 确认现状，但本轮不要修改实现。验证由调度器执行。', question
     ].join('\n'), 'regression-first', 'regression')
     if (!red.cwd) throw new Error('Missing test checkout')
@@ -66,7 +66,7 @@ export async function verifiedTask(ledger: Ledger, task: string, session: string
     const third = check(3, code.text, code.diff)
     if (!third.passed || third.action !== 'review') throw new Error('Attempt limit; operator decision required')
     const review = await run('review', [
-        '独立审查以下变更与验证证据。只有符合要求且无阻塞问题才在首行单独写 APPROVE，否则首行单独写 BLOCK，下一行说明原因。',
+        '独立审查以下变更与验证证据。按流程必须追加回归测试，任务中的实现范围约束仅针对源文件。只有符合要求且无阻塞问题才在首行单独写 APPROVE，否则首行单独写 BLOCK，下一行说明原因。',
         question, tests.diff, code.diff, third.evidence
     ].join('\n'), 'verified-diff', 'review')
     // Independent review: APPROVE accepts. A first-line BLOCK that carries a real
@@ -94,7 +94,7 @@ export async function verifiedTask(ledger: Ledger, task: string, session: string
         evidence = check(4, reworkCode.text, reworkCode.diff)
         if (!evidence.passed || evidence.action !== 'review') throw new Error('Attempt limit; operator decision required')
         verdict = await run('review', [
-            '独立审查以下变更与验证证据。只有符合要求且无阻塞问题才在首行单独写 APPROVE，否则首行写 BLOCK 并说明原因。',
+            '独立审查以下变更与验证证据。按流程必须追加回归测试，任务中的实现范围约束仅针对源文件。只有符合要求且无阻塞问题才在首行单独写 APPROVE，否则首行写 BLOCK 并说明原因。',
             question, tests.diff, reworkCode.diff, evidence.evidence
         ].join('\n'), 'verified-diff', 'review-rework')
         if (verdict.effective === reworked.effective || firstLine(verdict.reply) !== 'APPROVE') {

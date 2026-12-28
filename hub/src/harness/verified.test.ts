@@ -40,7 +40,7 @@ async function fixture(replyFor: (key: string) => string, onRework?: (repair: st
     git('worktree', 'add', '-q', '--detach', repair, head)
     // Regression-first round: failing suite in the main checkout, candidate fix in the worktree.
     writeFileSync(join(root, 'x.test.ts'),
-        "import {test,expect} from 'bun:test'; import {x} from './x'; test('value',()=>expect(x).toBe(2))")
+        "// suite\nimport {test,expect} from 'bun:test'; import {x} from './x'; test('value',()=>expect(x).toBe(2))")
     writeFileSync(join(repair, 'x.ts'), 'export const x = 2')
     const calls: string[] = []
     const prompts: Record<string, string> = {}
