@@ -1,0 +1,234 @@
+import { describe, expect, it } from 'bun:test'
+import type { Session } from '@hapi/protocol/types'
+import { CONTINUE_MESSAGE_LOCAL_ID_PREFIX, InterruptedTurnContinuer } from './interruptedTurns'
+
+const MACHINE = 'machine-1'
+const settle = () => new Promise((resolve) => setTimeout(resolve, 0))
+
+function harness() {
+    const state = { now: 1_000_000, online: true }
+    const sessions = new Map<string, Session>()
+    const prompts = new Map<string, string[]>()
+    const sent: string[] = []
+    const woken: string[] = []
+    let wake = async (sessionId: string): Promise<string | null> => sessionId
+    const continuer = new InterruptedTurnContinuer({
+        getSession: (sessionId) => sessions.get(sessionId),
+        isMachineOnline: () => state.online,
+        getNewestPromptIds: (sessionId, limit) => (prompts.get(sessionId) ?? []).slice(0, limit),
+        wake: (sessionId) => { woken.push(sessionId); return wake(sessionId) },
+        sendMessage: async (sessionId, { localId }) => {
+            sent.push(sessionId)
+            prompts.set(sessionId, [localId, ...prompts.get(sessionId) ?? []])
+        },
+        now: () => state.now
+    })
+    return {
+        state, sessions, prompts, sent, woken,
+        setWake: (next: typeof wake) => { wake = next },
+        merge: (from: string, to: string) => {
+            sessions.set(to, { ...sessions.get(from)!, id: to })
+            sessions.delete(from)
+            continuer.followMergedSession(from, to)
+        },
+        cutOff: (id: string, session: Partial<Session> = {}, interruptedAt = state.now) => {
+            sessions.set(id, { id, metadata: {}, agentState: null, ...session } as Session)
+            continuer.add(id, MACHINE, interruptedAt)
+        },
+        reReport: (id: string, at: number) => continuer.add(id, MACHINE, at),
+        tick: async () => { continuer.tick(); await settle() }
+    }
+}
+
+describe('InterruptedTurnContinuer', () => {
+    it('reopens one session at a time per machine', async () => {
+        const h = harness()
+        const started: Array<(id: string) => void> = []
+        h.setWake(() => new Promise((resolve) => started.push(resolve)))
+        h.cutOff('a')
+        h.cutOff('b')
+        await h.tick()
+        await h.tick()
+        expect(h.woken).toEqual(['a'])
+
+        started[0]!('a')
+        await settle()
+        expect(h.sent).toEqual(['a'])
+        expect(h.woken).toEqual(['a', 'b'])
+    })
+
+    it('posts once into the session a resume merged it into', async () => {
+        const h = harness()
+        h.setWake(async (id) => { h.merge(id, 'merged'); return 'merged' })
+        h.cutOff('a')
+        await h.tick()
+        await h.tick()
+        expect(h.sent).toEqual(['merged'])
+    })
+
+    it('follows a session that is merged into another one', async () => {
+        const h = harness()
+        h.cutOff('a')
+        h.merge('a', 'b')
+        await h.tick()
+        expect(h.woken).toEqual(['b'])
+        expect(h.sent).toEqual(['b'])
+    })
+
+    it('sends one prompt to a session that was reported twice or absorbed another one', async () => {
+        const h = harness()
+        h.cutOff('a')
+        h.cutOff('b')
+        h.cutOff('b')
+        h.merge('a', 'b')
+        await h.tick()
+        await h.tick()
+        expect(h.sent).toEqual(['b'])
+    })
+
+    it('keeps the retry schedule of a turn that is reported twice with the same interruption', async () => {
+        const h = harness()
+        const at = h.state.now
+        h.setWake(async () => null)
+        h.cutOff('a')
+        await h.tick()
+        h.state.now += 20_000
+        await h.tick()
+        expect(h.woken).toHaveLength(2)
+
+        h.reReport('a', at)
+        h.state.now += 5_000
+        await h.tick()
+        expect(h.woken).toHaveLength(2)
+
+        h.state.now += 25_000
+        await h.tick()
+        expect(h.woken).toHaveLength(3)
+    })
+
+    it('keeps protecting a prompt the user sent before the same interruption was reported again', async () => {
+        const h = harness()
+        const at = h.state.now
+        h.cutOff('a')
+        h.state.now += 10_000
+        h.sessions.get('a')!.lastUserMessageAt = h.state.now
+        h.reReport('a', at)
+        await h.tick()
+        expect(h.sent).toHaveLength(0)
+    })
+
+    it('rejects a duplicate report that carries an older interruption', async () => {
+        const h = harness()
+        const at = h.state.now
+        h.cutOff('a')
+        h.state.now += 10_000
+        h.sessions.get('a')!.lastUserMessageAt = h.state.now
+        h.reReport('a', at - 60_000)
+        await h.tick()
+        expect(h.sent).toHaveLength(0)
+    })
+
+    it('starts over when a newer interruption of the same session is reported', async () => {
+        const h = harness()
+        h.setWake(async () => null)
+        h.cutOff('a')
+        await h.tick()
+        expect(h.woken).toHaveLength(1)
+
+        h.state.now += 1_000
+        h.reReport('a', h.state.now)
+        await h.tick()
+        expect(h.woken).toHaveLength(2)
+    })
+
+    it('leaves a turn alone that was cut off more than a day ago', async () => {
+        const h = harness()
+        h.state.online = false
+        h.cutOff('a', {}, h.state.now - 22 * 60 * 60_000)
+        h.cutOff('b', {}, h.state.now - 23 * 60 * 60_000)
+        h.state.now += 90 * 60_000
+        h.state.online = true
+        await h.tick()
+        expect(h.sent).toEqual(['a'])
+    })
+
+    it('continues a newer turn that was cut off while the one before was still waiting', async () => {
+        const h = harness()
+        h.state.online = false
+        h.cutOff('a')
+        h.state.now += 60_000
+        h.cutOff('a', { lastUserMessageAt: h.state.now - 1 })
+        h.state.online = true
+        await h.tick()
+        expect(h.sent).toEqual(['a'])
+    })
+
+    it('stays quiet when somebody sent a prompt while the session was starting', async () => {
+        const h = harness()
+        h.setWake(async (id) => { h.sessions.get(id)!.lastUserMessageAt = h.state.now + 1; return id })
+        h.cutOff('a')
+        await h.tick()
+        await h.tick()
+        expect(h.woken).toEqual(['a'])
+        expect(h.sent).toHaveLength(0)
+    })
+
+    it('waits for the machine, retries with a growing delay, then gives up', async () => {
+        const h = harness()
+        h.setWake(async () => null)
+        h.state.online = false
+        h.cutOff('a')
+        await h.tick()
+        expect(h.woken).toHaveLength(0)
+
+        h.state.online = true
+        for (let elapsed = 0; elapsed < 10 * 60_000; elapsed += 5_000) {
+            await h.tick()
+            h.state.now += 5_000
+        }
+        expect(h.woken).toHaveLength(5)
+        expect(h.sent).toHaveLength(0)
+    })
+
+    it('stops after three restarts in a row without another prompt', async () => {
+        const h = harness()
+        for (let restart = 0; restart < 5; restart += 1) {
+            h.cutOff('a')
+            await h.tick()
+        }
+        expect(h.sent).toHaveLength(3)
+        expect(h.prompts.get('a')!.every((id) => id.startsWith(CONTINUE_MESSAGE_LOCAL_ID_PREFIX))).toBe(true)
+
+        h.prompts.get('a')!.unshift('from-the-user')
+        h.cutOff('a')
+        await h.tick()
+        expect(h.sent).toHaveLength(4)
+    })
+
+    it.each<[string, Partial<Session>]>([
+        ['is archived', { metadata: { lifecycleState: 'archived' } as Session['metadata'] }],
+        ['got a prompt since', { lastUserMessageAt: 1_000_001 }],
+        ['is used from a terminal', { agentState: { controlledByUser: true } }],
+        ['runs in a terminal', { agentState: { startingMode: 'pty' } }],
+        ['waits for an answer', { agentState: { requests: { r1: { tool: 'AskUserQuestion', arguments: {} } } } }],
+        ['reported that it needs somebody', { lastNotify: { status: 'needs_decision', at: 999_000, note: null } }]
+    ])('leaves a session alone that %s', async (_reason, session) => {
+        const h = harness()
+        h.cutOff('a', session)
+        await h.tick()
+        expect(h.woken).toHaveLength(0)
+    })
+
+    it.each<[string, Partial<Session>]>([
+        ['reported progress', { lastNotify: { status: 'in_progress', at: 999_000, note: null } }],
+        ['reported a blocker that was dismissed', {
+            lastNotify: { status: 'blocked', at: 999_000, note: null },
+            blockedAck: { at: 999_500, reason: 'solved', keys: ['notify:999000'] }
+        }]
+    ])('continues a session that %s', async (_reason, session) => {
+        const h = harness()
+        h.cutOff('a', session)
+        await h.tick()
+        expect(h.sent).toEqual(['a'])
+    })
+})
