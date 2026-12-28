@@ -270,7 +270,13 @@ export class ApiMachineClient {
 
         this.rpcHandlerManager.registerHandler<AgentQuotasRequest, AgentQuotasResponse>(
             RPC_METHODS.AgentQuotas,
-            async (params) => await getAgentQuotasResponse({ refresh: params?.refresh === true })
+            async (params) => {
+                if (process.env.HAPI_PERSONAL_HARNESS === '1') {
+                    const { personalQuotas } = await import('@/modules/harness/quota')
+                    return personalQuotas(params?.refresh === true)
+                }
+                return getAgentQuotasResponse({ refresh: params?.refresh === true })
+            }
         )
 
         this.rpcHandlerManager.registerHandler<PathExistsRequest, PathExistsResponse>(RPC_METHODS.PathExists, async (params) => {

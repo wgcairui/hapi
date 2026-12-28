@@ -408,8 +408,8 @@ function createAbortSignal(signal: AbortSignal | undefined, timeoutMs: number): 
     }
 }
 
-export async function executeUsageQueryTemplate(
-    agent: UsageQueryAgent,
+export async function executeUsageQueryTemplate<A extends UsageQueryAgent | 'pi'>(
+    agent: A,
     template: UsageQueryTemplate,
     credentials: ResolvedUsageCredentials,
     options: {
@@ -417,7 +417,7 @@ export async function executeUsageQueryTemplate(
         timeoutMs?: number
         now?: number
     } = {}
-): Promise<UsageQueryResult> {
+): Promise<Omit<UsageQueryResult, 'agent'> & { agent: A }> {
     if (!credentials.baseUrl) throw new UsageQueryExecutionError('Base URL is not configured')
     if (!credentials.apiKey) throw new UsageQueryExecutionError('API key is not configured')
 

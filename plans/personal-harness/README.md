@@ -2,7 +2,7 @@
 
 [实施与验收清单](tasks.md) · [远程接入方案](remote.md) · [上游基线 1d8557f](https://github.com/tiann/hapi/tree/1d8557fed8a7ad7e8001f4e95f51da7bedb22dc1)
 
-本目录记录 Fork 的开发计划。新增能力尚未交付。首版目标是在 iPhone 发起一个仓库任务，由 Mac 使用智谱和 ChatGPT 订阅完成调查、实施与独立审查。普通模型遇到阻碍时可请求高级模型给方案，完成后交回原实施者。MiniMax M Plan 可选，缺少该订阅不阻塞首版。
+本目录记录 Fork 的开发计划。[本机角色派单、隔离与个人额度](harness-acceptance.md)已可用，自动调度仍待开发。首版目标是在 iPhone 发起一个仓库任务，由 Mac 使用智谱和 ChatGPT 订阅完成调查、实施与独立审查。普通模型遇到阻碍时可请求高级模型给方案，完成后交回原实施者。MiniMax M Plan 可选，缺少该订阅不阻塞首版。
 
 ## 复用边界
 

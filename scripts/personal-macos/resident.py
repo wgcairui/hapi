@@ -52,6 +52,8 @@ def _plist(label, program_args, sandbox=None, external=None):
         "Umask": 0o077,
         "EnvironmentVariables": env,
     }
+    if label == "runner":
+        env["HAPI_PERSONAL_HARNESS"] = "1"
     if sandbox:
         d["WorkingDirectory"] = sandbox
     return d

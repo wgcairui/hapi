@@ -73,6 +73,9 @@ class ResidentTests(unittest.TestCase):
         )
         self.assertEqual(run["WorkingDirectory"], str(self.sandbox))
         tun = self.load(2)
+        self.assertEqual(run["EnvironmentVariables"]["HAPI_PERSONAL_HARNESS"], "1")
+        for service in (hub, tun):
+            self.assertNotIn("HAPI_PERSONAL_HARNESS", service.get("EnvironmentVariables", {}))
         self.assertEqual(tun["ProgramArguments"], self.tunnel_argv())
 
     def test_gen_tunnel_user(self):
